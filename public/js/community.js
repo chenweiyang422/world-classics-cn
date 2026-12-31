@@ -597,7 +597,11 @@ export async function renderGovernance(root) {
       <div class="container">
         <div class="panel empty-state">
           <h2 class="font-serif">需要审校编辑或管理员权限</h2>
-          <p>请点击页面右上角账号菜单，一键切换为「<strong>陈墨渊（图书审校/编辑）</strong>」或「<strong>林清河（平台管理员）</strong>」以体验审核队列、防 AI 垃圾风控拦截与全局内容治理功能。</p>
+          <p>${
+            state.cloudMode
+              ? '请点击页面右上角「<strong>访客 · 登录</strong>」，使用已获审校编辑（reviewer）或管理员（admin）授权的账号登录后进入治理台。'
+              : '请点击页面右上角账号菜单，一键切换为「<strong>陈墨渊（图书审校/编辑）</strong>」或「<strong>林清河（平台管理员）</strong>」以体验审核队列、防 AI 垃圾风控拦截与全局内容治理功能。'
+          }</p>
         </div>
       </div>`;
     return;
