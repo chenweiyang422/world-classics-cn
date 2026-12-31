@@ -33,8 +33,46 @@ function saveSession(sess) {
   else localStorage.setItem(SESSION_KEY, JSON.stringify(sess));
 }
 
+export function translateAuthError(rawMsg = '', code = '') {
+  const m = String(rawMsg || '').toLowerCase();
+  const c = String(code || '').toLowerCase();
+  if (c === 'invalid_credentials' || m.includes('invalid login credentials')) {
+    return '邮箱或密码不正确。若之前使用过免密魔法链接，可切换到「邮箱免密」登录，或在下方点「忘记密码」设置密码。';
+  }
+  if (c === 'email_not_confirmed' || m.includes('email not confirmed')) {
+    return '该邮箱尚未完成验证，请前往收件箱点击最新一封验证邮件里的确认链接。';
+  }
+  if (
+    c === 'over_email_send_rate_limit' ||
+    c === 'over_request_rate_limit' ||
+    m.includes('rate limit') ||
+    m.includes('only request this after')
+  ) {
+    return '发送过于频繁，请稍等片刻再试（默认免费邮件通道有每小时发信频次限制）。';
+  }
+  if (c === 'user_already_exists' || m.includes('already registered') || m.includes('already exists')) {
+    return '该邮箱已注册，请直接切换到「密码登录」或「邮箱免密」登录。';
+  }
+  if (c === 'weak_password' || m.includes('password should be at least')) {
+    return '密码长度不足，请至少输入 6 位字符。';
+  }
+  if (c === 'same_password' || m.includes('different from the old password')) {
+    return '新密码不能与当前密码相同，请换一个密码。';
+  }
+  if (c === 'otp_expired' || m.includes('expired') || m.includes('one-time token')) {
+    return '登录/验证链接已失效或已被更新的邮件覆盖，请点击收件箱中最新一封邮件，或重新登录。';
+  }
+  if (c === 'signup_disabled' || m.includes('signups not allowed')) {
+    return '当前暂未开放新用户注册，请联系管理员。';
+  }
+  if (m.includes('unable to validate email') || m.includes('invalid email')) {
+    return '请输入格式正确的电子邮箱地址。';
+  }
+  return rawMsg || '操作失败，请稍后重试。';
+}
+
 /**
- * Capture Supabase Magic Link / GitHub OAuth redirect tokens or error params from URL hash
+ * Capture Supabase Magic Link / GitHub OAuth / Password Recovery redirect tokens or error params from URL hash
  */
 export function captureAuthRedirectFromHash() {
   if (!isCloudMode()) return { ok: false };
@@ -43,10 +81,11 @@ export function captureAuthRedirectFromHash() {
     const params = new URLSearchParams(h.replace(/^#\/?/, ''));
     const access_token = params.get('access_token');
     const refresh_token = params.get('refresh_token');
+    const type = params.get('type') || '';
     if (access_token) {
       saveSession({ access_token, refresh_token, saved_at: Date.now() });
       history.replaceState(null, '', location.pathname + '#/');
-      return { ok: true };
+      return { ok: true, recovery: type === 'recovery' };
     }
   }
   if (h.includes('error=') || h.includes('error_code=')) {
@@ -54,11 +93,7 @@ export function captureAuthRedirectFromHash() {
     const code = params.get('error_code') || params.get('error') || '';
     const desc = (params.get('error_description') || '').replace(/\+/g, ' ');
     history.replaceState(null, '', location.pathname + '#/');
-    const friendly =
-      code === 'otp_expired'
-        ? '登录/验证链接已过期或被更新的邮件替代，请点击最新一封邮件中的链接，或重新登录。'
-        : `云端认证失败（${code || 'error'}）：${desc || '请重试'}`;
-    return { ok: false, error: friendly };
+    return { ok: false, error: translateAuthError(desc, code) };
   }
   return { ok: false };
 }
@@ -102,7 +137,9 @@ async function sbFetch(endpoint, { method = 'GET', body, headers = {}, prefer } 
       if (refreshed) return sbFetch(endpoint, { method, body, headers, prefer });
       saveSession(null);
     }
-    const msg = json?.message || json?.error_description || json?.msg || json?.error || `云端请求失败 (${res.status})`;
+    const rawMsg = json?.message || json?.error_description || json?.msg || json?.error || `云端请求失败 (${res.status})`;
+    const errCode = json?.error_code || json?.code || '';
+    const msg = endpoint.startsWith('/auth/') ? translateAuthError(rawMsg, errCode) : rawMsg;
     const err = new Error(msg);
     err.status = res.status;
     err.data = json;
@@ -240,12 +277,48 @@ async function getCurrentProfile() {
 }
 
 export async function sendMagicLink(email) {
+  const cleanEmail = String(email || '').trim();
   const redirectTo = `${location.origin}${location.pathname}`;
   await sbFetch('/auth/v1/otp', {
     method: 'POST',
-    body: { email, create_user: true, options: { emailRedirectTo: redirectTo } },
+    body: { email: cleanEmail, create_user: true, options: { emailRedirectTo: redirectTo } },
   });
-  return { ok: true, message: `登录链接已发送至 ${email}，请查收邮件并点击确认。` };
+  return { ok: true, message: `一次性登录链接已发送至 ${cleanEmail}，请打开收件箱中最新一封邮件点击确认。` };
+}
+
+export async function sendPasswordReset(email) {
+  const cleanEmail = String(email || '').trim();
+  const redirectTo = `${location.origin}${location.pathname}`;
+  await sbFetch('/auth/v1/recover', {
+    method: 'POST',
+    body: { email: cleanEmail, redirect_to: redirectTo },
+  });
+  return { ok: true, message: `重设密码邮件已发送至 ${cleanEmail}，点击邮件中的链接后即可设置新密码。` };
+}
+
+export async function updateMyPassword(newPassword) {
+  if (!newPassword || String(newPassword).length < 6) {
+    throw new Error('新密码至少需要 6 位字符。');
+  }
+  await sbFetch('/auth/v1/user', {
+    method: 'PUT',
+    body: { password: String(newPassword) },
+  });
+  return { ok: true, message: '登录密码已更新，下次可直接使用邮箱与密码登录。' };
+}
+
+export async function updateMyProfile({ display_name }) {
+  const cleanName = String(display_name || '').trim();
+  if (!cleanName || cleanName.length < 2) {
+    throw new Error('署名昵称至少需要 2 个字符。');
+  }
+  const me = await getCurrentProfile();
+  if (!me) throw new Error('请先登录后再修改资料。');
+  await sbFetch(`/rest/v1/profiles?id=eq.${me.id}`, {
+    method: 'PATCH',
+    body: { display_name: cleanName },
+  });
+  return { ok: true, user: await getCurrentProfile() };
 }
 
 export function getGitHubOAuthUrl() {
@@ -280,12 +353,21 @@ export async function cloudApi(pathWithQuery, options = {}) {
     return { user: await getCurrentProfile() };
   }
   if (method === 'POST' && pathname === '/api/auth/register') {
+    const cleanEmail = String(body.email || '').trim();
+    const cleanDisplay = String(body.display_name || '').trim() || cleanEmail.split('@')[0] || '译者';
+    const cleanUser =
+      String(body.username || '').trim() ||
+      cleanEmail
+        .split('@')[0]
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 24) ||
+      `user_${Date.now().toString(36)}`;
     const data = await sbFetch('/auth/v1/signup', {
       method: 'POST',
       body: {
-        email: body.email,
+        email: cleanEmail,
         password: body.password,
-        data: { username: body.username, display_name: body.display_name },
+        data: { username: cleanUser, display_name: cleanDisplay },
       },
     });
     if (data?.access_token) {
@@ -299,7 +381,11 @@ export async function cloudApi(pathWithQuery, options = {}) {
       }
       return { user: await getCurrentProfile() };
     }
-    return { user: null, message: '注册验证邮件已发送，请查收邮箱完成确认后登录。' };
+    return {
+      user: null,
+      needs_verification: true,
+      message: `验证邮件已发送至 ${cleanEmail}，请点击收件箱中最新一封邮件里的链接完成激活。`,
+    };
   }
   if (method === 'POST' && pathname === '/api/auth/logout') {
     try { await sbFetch('/auth/v1/logout', { method: 'POST' }); } catch {}
