@@ -417,7 +417,7 @@ async function route() {
 }
 
 async function bootstrap() {
-  captureAuthRedirectFromHash();
+  const authRedirect = captureAuthRedirectFromHash();
   const [meRes, demoRes, booksMetaRes] = await Promise.all([
     api('/api/auth/me'),
     api('/api/demo-accounts'),
@@ -439,6 +439,11 @@ async function bootstrap() {
 
   window.addEventListener('hashchange', route);
   await route();
+  if (authRedirect?.error) {
+    toast(authRedirect.error, 'error');
+  } else if (authRedirect?.ok && state.user) {
+    toast(`欢迎回来，${state.user.display_name}！`, 'success');
+  }
 }
 
 bootstrap();
