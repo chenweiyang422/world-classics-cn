@@ -10,6 +10,7 @@ import {
   openDrawer,
   openModal,
 } from './api.js';
+import { importCorpusToCloud } from './supabaseAdapter.js';
 
 const isEditor = () => state.user && (state.user.role === 'reviewer' || state.user.role === 'admin');
 const isAdmin = () => state.user && state.user.role === 'admin';
@@ -788,6 +789,24 @@ export async function renderGovernance(root) {
       });
     } else if (activeTab === 'books' && isAdmin()) {
       body.innerHTML = `
+        ${
+          state.cloudMode
+            ? `
+        <div class="panel mb-12">
+          <div class="flex-between">
+            <div>
+              <div style="font-weight:700;font-size:15px" class="font-serif">一键导入全量书库数据（corpus.json）</div>
+              <div class="text-sm text-muted mt-8">选择本地生成的 <code>platform/data/corpus.json</code>，直接通过管理员权限将全部 14 部名著、98 章节、8,494 对齐段落与 460 条术语同步至云端数据库。</div>
+            </div>
+            <div class="flex-row">
+              <input type="file" id="gov-corpus-file" accept=".json,application/json" style="display:none" />
+              <button type="button" class="btn btn-primary btn-sm" id="gov-import-corpus-btn">选择 corpus.json 并导入</button>
+            </div>
+          </div>
+          <div id="gov-import-progress" class="mt-8 text-sm text-muted" style="display:none"></div>
+        </div>`
+            : ''
+        }
         <div class="panel" style="overflow-x:auto">
           <table class="data-table">
             <thead><tr><th>书目</th><th>生命周期进度</th><th>版权核验状态</th><th>上架状态</th></tr></thead>
@@ -812,6 +831,37 @@ export async function renderGovernance(root) {
             </tbody>
           </table>
         </div>`;
+
+      const importBtn = document.getElementById('gov-import-corpus-btn');
+      const fileInp = document.getElementById('gov-corpus-file');
+      const progEl = document.getElementById('gov-import-progress');
+      if (importBtn && fileInp) {
+        importBtn.onclick = () => fileInp.click();
+        fileInp.onchange = async () => {
+          const file = fileInp.files?.[0];
+          if (!file) return;
+          importBtn.disabled = true;
+          importBtn.textContent = '正在导入云端…';
+          progEl.style.display = 'block';
+          progEl.textContent = '正在解析 corpus.json…';
+          try {
+            const text = await file.text();
+            const corpus = JSON.parse(text);
+            const res = await importCorpusToCloud(corpus, (p) => {
+              progEl.textContent = `正在导入 [${p.bookIndex}/${p.totalBooks}]《${p.bookTitle}》 · 已写入 ${p.importedParas} 段 / 新增术语 ${p.importedGlossary} 条…`;
+            });
+            progEl.innerHTML = `<span style="color:var(--sage);font-weight:600">✅ 全量导入完成！共处理 ${res.totalBooks} 部书、同步 ${res.importedParas} 个段落、新增 ${res.importedGlossary} 条术语。</span>`;
+            toast(`全量书库导入完成（${res.importedParas} 段）！`, 'success');
+          } catch (err) {
+            progEl.innerHTML = `<span style="color:var(--danger)">导入失败：${esc(err.message)}</span>`;
+            toast(err.message, 'error');
+          } finally {
+            importBtn.disabled = false;
+            importBtn.textContent = '选择 corpus.json 并导入';
+            fileInp.value = '';
+          }
+        };
+      }
 
       body.querySelectorAll('[data-book-status]').forEach((sel) => {
         sel.onchange = async () => {
