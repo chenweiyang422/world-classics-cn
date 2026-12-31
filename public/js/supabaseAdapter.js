@@ -34,21 +34,33 @@ function saveSession(sess) {
 }
 
 /**
- * Capture Supabase Magic Link / GitHub OAuth redirect tokens from URL hash (#access_token=...)
+ * Capture Supabase Magic Link / GitHub OAuth redirect tokens or error params from URL hash
  */
 export function captureAuthRedirectFromHash() {
-  if (!isCloudMode()) return false;
+  if (!isCloudMode()) return { ok: false };
   const h = location.hash || '';
-  if (!h.includes('access_token=')) return false;
-  const params = new URLSearchParams(h.replace(/^#\/?/, ''));
-  const access_token = params.get('access_token');
-  const refresh_token = params.get('refresh_token');
-  if (access_token) {
-    saveSession({ access_token, refresh_token, saved_at: Date.now() });
-    history.replaceState(null, '', location.pathname + '#/');
-    return true;
+  if (h.includes('access_token=')) {
+    const params = new URLSearchParams(h.replace(/^#\/?/, ''));
+    const access_token = params.get('access_token');
+    const refresh_token = params.get('refresh_token');
+    if (access_token) {
+      saveSession({ access_token, refresh_token, saved_at: Date.now() });
+      history.replaceState(null, '', location.pathname + '#/');
+      return { ok: true };
+    }
   }
-  return false;
+  if (h.includes('error=') || h.includes('error_code=')) {
+    const params = new URLSearchParams(h.replace(/^#\/?/, ''));
+    const code = params.get('error_code') || params.get('error') || '';
+    const desc = (params.get('error_description') || '').replace(/\+/g, ' ');
+    history.replaceState(null, '', location.pathname + '#/');
+    const friendly =
+      code === 'otp_expired'
+        ? '登录/验证链接已过期或被更新的邮件替代，请点击最新一封邮件中的链接，或重新登录。'
+        : `云端认证失败（${code || 'error'}）：${desc || '请重试'}`;
+    return { ok: false, error: friendly };
+  }
+  return { ok: false };
 }
 
 async function sbFetch(endpoint, { method = 'GET', body, headers = {}, prefer } = {}) {
