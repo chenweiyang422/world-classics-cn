@@ -1,4 +1,5 @@
 import { api, esc, state, roleLabel, toast, openModal } from './api.js';
+import { isCloudMode, captureAuthRedirectFromHash, sendMagicLink, getGitHubOAuthUrl } from './supabaseAdapter.js';
 import { renderLibrary, renderBookDetail, renderReader } from './library.js';
 import { renderWorkbench } from './workbench.js';
 import { renderGlossary, renderMicroTasks, renderContributors, renderGovernance } from './community.js';
@@ -161,9 +162,57 @@ function renderTopbar(currentRoute) {
 
 function openAccountModal() {
   const u = state.user;
+  const cloud = isCloudMode();
   const close = openModal(
-    '账号登录与四类角色快捷体验',
-    `
+    cloud ? '登录 / 注册（云端认证）' : '账号登录与四类角色快捷体验',
+    cloud
+      ? `
+      <div class="alert alert-info">
+        试点期支持<strong>邮箱魔法链接（Magic Link）</strong>免密登录、邮箱密码登录及 <strong>GitHub 登录</strong>。未登录访客仅可浏览书库与已定稿章节。
+      </div>
+      ${
+        u
+          ? `<div class="subcard flex-between mb-12">
+               <div><strong>${esc(u.display_name)}</strong><div class="text-sm text-muted">${esc(u.email || '')} · ${esc(roleLabel(u.role))}</div></div>
+               <button type="button" class="btn btn-sm" id="logout-btn">退出登录</button>
+             </div>`
+          : ''
+      }
+      <div class="subcard mb-12">
+        <div class="text-sm mb-8" style="font-weight:600">邮箱魔法链接（免密一键登录）</div>
+        <form id="magic-link-form" class="flex-row">
+          <input class="input" style="flex:1" type="email" name="email" required placeholder="输入你的电子邮箱…" />
+          <button class="btn btn-primary btn-sm" type="submit">发送登录链接</button>
+        </form>
+        <div class="mt-8">
+          <a class="btn btn-sm" style="width:100%" href="${esc(getGitHubOAuthUrl())}">使用 GitHub 账号登录</a>
+        </div>
+      </div>
+
+      <div style="border-top:1px solid var(--border);padding-top:12px">
+        <div class="tabs">
+          <button class="tab-btn active" id="auth-tab-login">邮箱密码登录</button>
+          <button class="tab-btn" id="auth-tab-reg">注册新账号</button>
+        </div>
+        <form id="login-form">
+          <input class="input mb-8" style="width:100%" type="email" name="username" required placeholder="电子邮箱" />
+          <input class="input mb-8" style="width:100%" type="password" name="password" required placeholder="密码" />
+          <button class="btn btn-primary btn-sm" type="submit">登录</button>
+        </form>
+        <form id="reg-form" style="display:none">
+          <input class="input mb-8" style="width:100%" name="username" required placeholder="用户名（英文或拼音）" />
+          <input class="input mb-8" style="width:100%" name="display_name" required placeholder="署名昵称" />
+          <input class="input mb-8" style="width:100%" type="email" name="email" required placeholder="电子邮箱" />
+          <input class="input mb-8" style="width:100%" type="password" name="password" required placeholder="设置密码（至少 6 位）" />
+          <label class="flex-row mb-12 text-sm" style="align-items:flex-start">
+            <input type="checkbox" name="agreed_license" checked style="margin-top:3px" />
+            <span>我同意平台统一的 <strong>CC BY-SA 4.0 开放共享协议</strong>。</span>
+          </label>
+          <button class="btn btn-primary btn-sm" type="submit">注册</button>
+        </form>
+      </div>
+      `
+      : `
       <div class="alert alert-info">
         本平台严格实行 <strong>普通读者 / 注册贡献者 / 图书审校编辑 / 平台管理员</strong> 四级权限体系。您可以一键切换以下演示身份体验完整审校与风控治理流程，或注册新账号。
       </div>
@@ -220,6 +269,20 @@ function openAccountModal() {
       </div>
     `
   );
+
+  const magicForm = document.getElementById('magic-link-form');
+  if (magicForm) {
+    magicForm.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      try {
+        const res = await sendMagicLink(fd.get('email'));
+        toast(res.message, 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  }
 
   document.querySelectorAll('[data-switch-user]').forEach((btn) => {
     btn.onclick = async () => {
@@ -354,6 +417,7 @@ async function route() {
 }
 
 async function bootstrap() {
+  captureAuthRedirectFromHash();
   const [meRes, demoRes, booksMetaRes] = await Promise.all([
     api('/api/auth/me'),
     api('/api/demo-accounts'),

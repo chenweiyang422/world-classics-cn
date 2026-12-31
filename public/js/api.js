@@ -1,12 +1,18 @@
+import { isCloudMode, cloudApi } from './supabaseAdapter.js';
+
 export const state = {
   user: null,
   demoAccounts: [],
+  cloudMode: isCloudMode(),
   libraryFilters: { q: '', era: '', category: '', language: '', status: '' },
   libraryFacets: { eras: [], categories: [], languages: [], statuses: ['筹备中', '校对中', '已定稿'] },
   onLibraryFilterChange: null,
 };
 
 export async function api(path, options = {}) {
+  if (isCloudMode()) {
+    return await cloudApi(path, options);
+  }
   const opts = {
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     credentials: 'same-origin',

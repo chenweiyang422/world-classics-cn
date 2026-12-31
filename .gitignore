@@ -4,6 +4,15 @@
 # Dependencies
 node_modules/
 
+# Secrets & local env files (NEVER commit to GitHub!)
+.env
+.env.local
+.env.*.local
+
+# Build output & local backups
+dist/
+backups/
+
 # Generated data & live SQLite database files
 data/classics.db
 data/classics.db-shm

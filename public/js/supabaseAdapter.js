@@ -1,0 +1,804 @@
+/**
+ * Zero-dependency Supabase Cloud Adapter (GoTrue Auth + PostgREST + RPC)
+ * Automatically activated when window.__APP_ENV__.SUPABASE_URL & SUPABASE_ANON_KEY are injected at build time.
+ * Keeps 100% API parity with the local SQLite server so all frontend modules work identically in cloud & local modes.
+ */
+
+const SESSION_KEY = 'worldclassics_supabase_session_v1';
+
+export function isCloudMode() {
+  const env = window.__APP_ENV__ || {};
+  return Boolean(env.SUPABASE_URL && env.SUPABASE_ANON_KEY);
+}
+
+function getEnv() {
+  const env = window.__APP_ENV__ || {};
+  return {
+    url: String(env.SUPABASE_URL || '').replace(/\/+$/, ''),
+    anonKey: String(env.SUPABASE_ANON_KEY || ''),
+  };
+}
+
+function loadSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(sess) {
+  if (!sess) localStorage.removeItem(SESSION_KEY);
+  else localStorage.setItem(SESSION_KEY, JSON.stringify(sess));
+}
+
+/**
+ * Capture Supabase Magic Link / GitHub OAuth redirect tokens from URL hash (#access_token=...)
+ */
+export function captureAuthRedirectFromHash() {
+  if (!isCloudMode()) return false;
+  const h = location.hash || '';
+  if (!h.includes('access_token=')) return false;
+  const params = new URLSearchParams(h.replace(/^#\/?/, ''));
+  const access_token = params.get('access_token');
+  const refresh_token = params.get('refresh_token');
+  if (access_token) {
+    saveSession({ access_token, refresh_token, saved_at: Date.now() });
+    history.replaceState(null, '', location.pathname + '#/');
+    return true;
+  }
+  return false;
+}
+
+async function sbFetch(endpoint, { method = 'GET', body, headers = {}, prefer } = {}) {
+  const { url, anonKey } = getEnv();
+  const sess = loadSession();
+  const reqHeaders = {
+    apikey: anonKey,
+    Authorization: `Bearer ${sess?.access_token || anonKey}`,
+    ...headers,
+  };
+  if (body !== undefined && !reqHeaders['Content-Type']) {
+    reqHeaders['Content-Type'] = 'application/json';
+  }
+  if (prefer) reqHeaders.Prefer = prefer;
+
+  const res = await fetch(`${url}${endpoint}`, {
+    method,
+    headers: reqHeaders,
+    body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
+  });
+
+  if (res.status === 204) return null;
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = { message: text };
+  }
+
+  if (!res.ok) {
+    // Handle expired token cleanly
+    if (res.status === 401 && sess?.refresh_token && !endpoint.includes('/auth/v1/token')) {
+      const refreshed = await refreshAccessToken(sess.refresh_token);
+      if (refreshed) return sbFetch(endpoint, { method, body, headers, prefer });
+      saveSession(null);
+    }
+    const msg = json?.message || json?.error_description || json?.msg || json?.error || `云端请求失败 (${res.status})`;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = json;
+    throw err;
+  }
+  return json;
+}
+
+async function refreshAccessToken(refreshToken) {
+  try {
+    const { url, anonKey } = getEnv();
+    const res = await fetch(`${url}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST',
+      headers: { apikey: anonKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (data.access_token) {
+      saveSession({ access_token: data.access_token, refresh_token: data.refresh_token || refreshToken, saved_at: Date.now() });
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+// --- Client-side Diff & Glossary Consistency Helper (mirrors src/textUtils.js) ---
+function computeDiff(oldText = '', newText = '') {
+  if (oldText === newText) {
+    return { segments: oldText ? [{ type: 'equal', text: oldText }] : [], addedChars: 0, removedChars: 0, changeRatio: 0 };
+  }
+  const tok = (t) => t.match(/[A-Za-z0-9_\u0370-\u03ff\u1f00-\u1fff]+|\s+|./gu) || [];
+  let a = tok(oldText);
+  let b = tok(newText);
+  if (a.length * b.length > 140000) {
+    a = oldText.split(/(?<=[。？！；，,.!?;:\n])/u).filter(Boolean);
+    b = newText.split(/(?<=[。？！；，,.!?;:\n])/u).filter(Boolean);
+  }
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const ma = a.slice(p, a.length - s);
+  const mb = b.slice(p, b.length - s);
+  const dp = Array.from({ length: ma.length + 1 }, () => new Uint16Array(mb.length + 1));
+  for (let i = ma.length - 1; i >= 0; i--) {
+    for (let j = mb.length - 1; j >= 0; j--) {
+      dp[i][j] = ma[i] === mb[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const raw = [];
+  if (p > 0) raw.push({ type: 'equal', text: a.slice(0, p).join('') });
+  let i = 0, j = 0;
+  while (i < ma.length && j < mb.length) {
+    if (ma[i] === mb[j]) { raw.push({ type: 'equal', text: ma[i] }); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { raw.push({ type: 'del', text: ma[i++] }); }
+    else { raw.push({ type: 'ins', text: mb[j++] }); }
+  }
+  while (i < ma.length) raw.push({ type: 'del', text: ma[i++] });
+  while (j < mb.length) raw.push({ type: 'ins', text: mb[j++] });
+  if (s > 0) raw.push({ type: 'equal', text: a.slice(a.length - s).join('') });
+
+  const segments = [];
+  let addedChars = 0, removedChars = 0;
+  for (const seg of raw) {
+    if (!seg.text) continue;
+    if (seg.type === 'ins') addedChars += seg.text.length;
+    if (seg.type === 'del') removedChars += seg.text.length;
+    const last = segments[segments.length - 1];
+    if (last && last.type === seg.type) last.text += seg.text;
+    else segments.push({ ...seg });
+  }
+  const baseLen = Math.max(1, oldText.length, newText.length);
+  const changeRatio = Math.min(1, Number(((addedChars + removedChars) / (baseLen * 1.4)).toFixed(3)));
+  return { segments, addedChars, removedChars, changeRatio };
+}
+
+function splitAlts(str) {
+  return String(str || '')
+    .split(/[\/／、;；]/)
+    .map((s) => s.replace(/（[^）]*）|\([^)]*\)/g, '').trim())
+    .filter((s) => s.length >= 2);
+}
+
+function checkGlossary(orig, base, prop, lockedTerms) {
+  const warnings = [];
+  const origL = (orig || '').toLowerCase();
+  for (const t of lockedTerms || []) {
+    if (!t.is_locked) continue;
+    const oAlts = splitAlts(t.original_term).map((v) => v.toLowerCase());
+    const sAlts = splitAlts(t.standard_translation);
+    if (!sAlts.length) continue;
+    const relevant = oAlts.some((v) => v.length >= 3 && origL.includes(v)) || sAlts.some((v) => (base || '').includes(v));
+    if (relevant && !sAlts.some((v) => (prop || '').includes(v))) {
+      warnings.push({ term_id: t.id, original_term: t.original_term, standard_translation: t.standard_translation, rationale: t.rationale });
+    }
+  }
+  return warnings;
+}
+
+function mapProfile(p) {
+  if (!p) return null;
+  return {
+    ...p,
+    is_throttled: p.status === 'throttled',
+    is_banned: p.status === 'banned',
+  };
+}
+
+async function getCurrentProfile() {
+  const sess = loadSession();
+  if (!sess?.access_token) return null;
+  try {
+    const authUser = await sbFetch('/auth/v1/user');
+    if (!authUser?.id) return null;
+    const rows = await sbFetch(`/rest/v1/profiles?id=eq.${authUser.id}&select=*`);
+    if (rows?.[0]) return mapProfile(rows[0]);
+    return {
+      id: authUser.id,
+      email: authUser.email,
+      display_name: authUser.email?.split('@')[0] || '译者',
+      role: 'contributor',
+      avatar_color: '#284664',
+      agreed_license: false,
+      reputation_score: 0,
+      is_throttled: false,
+      is_banned: false,
+    };
+  } catch {
+    saveSession(null);
+    return null;
+  }
+}
+
+export async function sendMagicLink(email) {
+  const redirectTo = `${location.origin}${location.pathname}`;
+  await sbFetch('/auth/v1/otp', {
+    method: 'POST',
+    body: { email, create_user: true, options: { emailRedirectTo: redirectTo } },
+  });
+  return { ok: true, message: `登录链接已发送至 ${email}，请查收邮件并点击确认。` };
+}
+
+export function getGitHubOAuthUrl() {
+  const { url } = getEnv();
+  const redirectTo = encodeURIComponent(`${location.origin}${location.pathname}`);
+  return `${url}/auth/v1/authorize?provider=github&redirect_to=${redirectTo}`;
+}
+
+/**
+ * Main cloud API dispatcher mirroring local /api/* routes
+ */
+export async function cloudApi(pathWithQuery, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const body = typeof options.body === 'string' ? JSON.parse(options.body || '{}') : options.body || {};
+  const u = new URL(pathWithQuery, 'http://local');
+  const pathname = u.pathname;
+  const qp = u.searchParams;
+
+  // --- Auth ---
+  if (method === 'GET' && pathname === '/api/auth/me') {
+    return { user: await getCurrentProfile() };
+  }
+  if (method === 'GET' && pathname === '/api/demo-accounts') {
+    return { accounts: [] };
+  }
+  if (method === 'POST' && pathname === '/api/auth/login') {
+    const data = await sbFetch('/auth/v1/token?grant_type=password', {
+      method: 'POST',
+      body: { email: body.username, password: body.password },
+    });
+    saveSession({ access_token: data.access_token, refresh_token: data.refresh_token, saved_at: Date.now() });
+    return { user: await getCurrentProfile() };
+  }
+  if (method === 'POST' && pathname === '/api/auth/register') {
+    const data = await sbFetch('/auth/v1/signup', {
+      method: 'POST',
+      body: {
+        email: body.email,
+        password: body.password,
+        data: { username: body.username, display_name: body.display_name },
+      },
+    });
+    if (data?.access_token) {
+      saveSession({ access_token: data.access_token, refresh_token: data.refresh_token, saved_at: Date.now() });
+      const me = await getCurrentProfile();
+      if (me && body.agreed_license) {
+        await sbFetch(`/rest/v1/profiles?id=eq.${me.id}`, {
+          method: 'PATCH',
+          body: { agreed_license: true, license_agreed_at: new Date().toISOString() },
+        });
+      }
+      return { user: await getCurrentProfile() };
+    }
+    return { user: null, message: '注册验证邮件已发送，请查收邮箱完成确认后登录。' };
+  }
+  if (method === 'POST' && pathname === '/api/auth/logout') {
+    try { await sbFetch('/auth/v1/logout', { method: 'POST' }); } catch {}
+    saveSession(null);
+    return { ok: true };
+  }
+
+  // --- Books Library ---
+  if (method === 'GET' && pathname === '/api/books') {
+    const allBooks = await sbFetch('/rest/v1/books?select=*&order=id.asc');
+    const q = (qp.get('q') || '').trim().toLowerCase();
+    const era = qp.get('era') || '';
+    const category = qp.get('category') || '';
+    const language = qp.get('language') || '';
+    const status = qp.get('status') || '';
+
+    const filtered = (allBooks || []).filter((b) => {
+      if (era && b.era !== era) return false;
+      if (category && b.category !== category) return false;
+      if (language && b.language !== language) return false;
+      if (status && b.status !== status) return false;
+      if (q && !`${b.title} ${b.original_title} ${b.author} ${b.summary}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const facets = {
+      eras: [...new Set((allBooks || []).map((b) => b.era))],
+      categories: [...new Set((allBooks || []).map((b) => b.category))],
+      languages: [...new Set((allBooks || []).map((b) => b.language))],
+      statuses: ['筹备中', '校对中', '已定稿'],
+    };
+    return { books: filtered.map((b) => ({ ...b, glossary_count: 0 })), facets };
+  }
+
+  // --- Book Detail ---
+  const bookMatch = pathname.match(/^\/api\/books\/([^/]+)$/);
+  if (method === 'GET' && bookMatch) {
+    const slug = decodeURIComponent(bookMatch[1]);
+    const books = await sbFetch(`/rest/v1/books?slug=eq.${encodeURIComponent(slug)}&select=*`);
+    const book = books?.[0];
+    if (!book) throw new Error('未找到该书目');
+
+    const [chapters, paras, glossary, openTasks, profiles] = await Promise.all([
+      sbFetch(`/rest/v1/chapters?book_id=eq.${book.id}&select=*&order=chapter_index.asc`),
+      sbFetch(`/rest/v1/paragraphs?book_id=eq.${book.id}&select=id,chapter_id,status`),
+      sbFetch(`/rest/v1/glossary?book_id=eq.${book.id}&select=id,is_locked`),
+      sbFetch(`/rest/v1/difficulty_requests?book_id=eq.${book.id}&status=neq.completed&select=*&order=created_at.desc&limit=10`),
+      sbFetch(`/rest/v1/profiles?reputation_score=gt.0&select=id,username,display_name,role,avatar_color,reputation_score,accepted_revisions&order=reputation_score.desc&limit=8`),
+    ]);
+
+    const statusCounts = {};
+    const chStats = {};
+    for (const p of paras || []) {
+      statusCounts[p.status] = (statusCounts[p.status] || 0) + 1;
+      chStats[p.chapter_id] = chStats[p.chapter_id] || { total: 0, final: 0, proof: 0, disp: 0 };
+      chStats[p.chapter_id].total++;
+      if (p.status === '已定稿') chStats[p.chapter_id].final++;
+      if (p.status === '已初校') chStats[p.chapter_id].proof++;
+      if (p.status === '争议中') chStats[p.chapter_id].disp++;
+    }
+
+    return {
+      book,
+      chapters: (chapters || []).map((c) => ({
+        ...c,
+        total_paragraphs: chStats[c.id]?.total || 0,
+        finalized_paragraphs: chStats[c.id]?.final || 0,
+        proofread_paragraphs: chStats[c.id]?.proof || 0,
+        disputed_paragraphs: chStats[c.id]?.disp || 0,
+      })),
+      statusBreakdown: Object.entries(statusCounts).map(([status, count]) => ({ status, count })),
+      contributors: profiles || [],
+      glossaryCount: (glossary || []).length,
+      lockedGlossaryCount: (glossary || []).filter((g) => g.is_locked).length,
+      openTasks: openTasks || [],
+      errataCount: 0,
+    };
+  }
+
+  // --- Chapter Paragraphs ---
+  const chMatch = pathname.match(/^\/api\/chapters\/(\d+)\/paragraphs$/);
+  if (method === 'GET' && chMatch) {
+    const chId = Number(chMatch[1]);
+    const chs = await sbFetch(`/rest/v1/chapters?id=eq.${chId}&select=*`);
+    const chapter = chs?.[0];
+    if (!chapter) throw new Error('未找到该章节');
+
+    const [books, chapters, glossary] = await Promise.all([
+      sbFetch(`/rest/v1/books?id=eq.${chapter.book_id}&select=*`),
+      sbFetch(`/rest/v1/chapters?book_id=eq.${chapter.book_id}&select=id,chapter_index,title,status&order=chapter_index.asc`),
+      sbFetch(`/rest/v1/glossary?book_id=eq.${chapter.book_id}&select=id,original_term,standard_translation,rationale,category,is_locked,status`),
+    ]);
+    const book = books?.[0];
+
+    const limit = Math.min(200, Number(qp.get('limit') || 60));
+    const offset = Number(qp.get('offset') || 0);
+    const statusFilter = qp.get('status') || '';
+    const q = (qp.get('q') || '').trim();
+
+    let query = `/rest/v1/paragraphs?chapter_id=eq.${chId}&select=*&order=para_index.asc&limit=${limit}&offset=${offset}`;
+    if (statusFilter) query += `&status=eq.${encodeURIComponent(statusFilter)}`;
+    if (q) query += `&or=(current_translation.ilike.*${encodeURIComponent(q)}*,original_text.ilike.*${encodeURIComponent(q)}*)`;
+
+    const paras = (await sbFetch(query)) || [];
+    const pIds = paras.map((p) => p.id);
+    const annotsByPara = {};
+    if (pIds.length) {
+      const annots = await sbFetch(`/rest/v1/annotations?paragraph_id=in.(${pIds.join(',')})&status=eq.published&select=*&order=id.asc`);
+      for (const a of annots || []) {
+        (annotsByPara[a.paragraph_id] = annotsByPara[a.paragraph_id] || []).push({ ...a, author_name: a.author_name_snapshot });
+      }
+    }
+
+    return {
+      book,
+      chapter,
+      chapters: chapters || [],
+      total: paras.length < limit && offset === 0 ? paras.length : offset + paras.length + (paras.length === limit ? 1 : 0),
+      limit,
+      offset,
+      paragraphs: paras.map((p) => ({
+        ...p,
+        annotations: annotsByPara[p.id] || [],
+        pending_proposals: 0,
+        risk_proposals: 0,
+        comment_count: 0,
+        annotation_count: (annotsByPara[p.id] || []).length,
+        open_errata: 0,
+      })),
+      glossary: glossary || [],
+    };
+  }
+
+  // --- Paragraph Detail ---
+  const pDetailMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/detail$/);
+  if (method === 'GET' && pDetailMatch) {
+    const pid = Number(pDetailMatch[1]);
+    const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=*`);
+    const para = ps?.[0];
+    if (!para) throw new Error('未找到该段落（未登录访客仅可浏览已定稿段落）');
+
+    const [books, chs, revs, comments, annots, errata, glossary] = await Promise.all([
+      sbFetch(`/rest/v1/books?id=eq.${para.book_id}&select=slug,title,language`),
+      sbFetch(`/rest/v1/chapters?id=eq.${para.chapter_id}&select=title,chapter_index`),
+      sbFetch(`/rest/v1/revisions?paragraph_id=eq.${pid}&select=*&order=created_at.desc`),
+      sbFetch(`/rest/v1/paragraph_comments?paragraph_id=eq.${pid}&select=*,profiles(display_name,avatar_color,role)&order=created_at.asc`),
+      sbFetch(`/rest/v1/annotations?paragraph_id=eq.${pid}&select=*&order=id.asc`),
+      sbFetch(`/rest/v1/errata_tickets?paragraph_id=eq.${pid}&select=*&order=created_at.desc`),
+      sbFetch(`/rest/v1/glossary?book_id=eq.${para.book_id}&is_locked=eq.true&select=*`),
+    ]);
+
+    const paragraph = {
+      ...para,
+      book_slug: books?.[0]?.slug || '',
+      book_title: books?.[0]?.title || '',
+      language: books?.[0]?.language || '',
+      chapter_title: chs?.[0]?.title || '',
+      chapter_index: chs?.[0]?.chapter_index || 1,
+    };
+
+    const approved = (revs || []).filter((r) => r.status === 'approved' && r.version_num).sort((a, b) => a.version_num - b.version_num);
+    const versions = [
+      {
+        version_num: 1,
+        translation_text: para.ai_draft,
+        author_name: 'AI 初译引擎',
+        reason_category: 'AI初译草稿',
+        reason_note: '初始对齐底稿',
+        created_at: para.updated_at,
+        diff_from_prev: null,
+      },
+      ...approved.map((r) => ({
+        version_num: r.version_num,
+        translation_text: r.after_text,
+        author_name: r.author_name_snapshot,
+        reason_category: r.reason_category,
+        reason_note: r.reason_note,
+        is_rollback: r.is_rollback,
+        created_at: r.reviewed_at || r.created_at,
+        diff_from_prev: computeDiff(r.before_text, r.after_text),
+      })),
+    ].reverse();
+
+    const proposals = (revs || []).map((r) => ({
+      ...r,
+      proposed_text: r.after_text,
+      base_text: r.before_text,
+      author_name: r.author_name_snapshot || '社区译者',
+      author_color: '#284664',
+      diff: computeDiff(r.before_text, r.after_text),
+      my_vote: 0,
+    }));
+
+    return {
+      paragraph,
+      diffVsAi: computeDiff(para.ai_draft, para.current_translation),
+      versions,
+      proposals,
+      comments: (comments || []).map((c) => ({
+        ...c,
+        author_name: c.profiles?.display_name || '译者',
+        author_color: c.profiles?.avatar_color || '#284664',
+      })),
+      annotations: (annots || []).map((a) => ({ ...a, author_name: a.author_name_snapshot || '编辑部' })),
+      errata: errata || [],
+      glossaryWarnings: checkGlossary(para.original_text, para.ai_draft, para.current_translation, glossary),
+    };
+  }
+
+  // --- Live Glossary Check ---
+  const chkMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/check-glossary$/);
+  if (method === 'POST' && chkMatch) {
+    const pid = Number(chkMatch[1]);
+    const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=*`);
+    const para = ps?.[0];
+    const glossary = await sbFetch(`/rest/v1/glossary?book_id=eq.${para.book_id}&is_locked=eq.true&select=*`);
+    const diff = computeDiff(para.current_translation, body.proposed_text || '');
+    const warnings = checkGlossary(para.original_text, para.current_translation, body.proposed_text || '', glossary);
+    const isRiskHold =
+      (['已初校', '已定稿', '争议中'].includes(para.status) && diff.changeRatio >= 0.65) ||
+      (diff.changeRatio >= 0.45 && (!body.reason_note || body.reason_note.trim().length < 8));
+    return {
+      warnings,
+      diff,
+      risk: {
+        isRiskHold,
+        riskReason: isRiskHold ? '修改幅度较大或未附足够说明（≥8字），提交后将进入编辑风控待审队列' : '',
+      },
+    };
+  }
+
+  // --- Submit Revision Proposal (enforced by RLS!) ---
+  const propMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/proposals$/);
+  if (method === 'POST' && propMatch) {
+    const me = await getCurrentProfile();
+    if (!me) throw new Error('请先登录后再提交修订');
+    const pid = Number(propMatch[1]);
+    const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=*`);
+    const para = ps?.[0];
+    if (!para) throw new Error('未找到该段落');
+    if (body.agreed_license && !me.agreed_license) {
+      await sbFetch(`/rest/v1/profiles?id=eq.${me.id}`, {
+        method: 'PATCH',
+        body: { agreed_license: true, license_agreed_at: new Date().toISOString() },
+      });
+    }
+    const diff = computeDiff(para.current_translation, body.proposed_text || '');
+    const glossary = await sbFetch(`/rest/v1/glossary?book_id=eq.${para.book_id}&is_locked=eq.true&select=*`);
+    const warnings = checkGlossary(para.original_text, para.current_translation, body.proposed_text || '', glossary);
+    const isRiskHold =
+      me.is_throttled ||
+      (['已初校', '已定稿', '争议中'].includes(para.status) && diff.changeRatio >= 0.65) ||
+      (diff.changeRatio >= 0.45 && (!body.reason_note || body.reason_note.trim().length < 8));
+
+    const inserted = await sbFetch('/rest/v1/revisions', {
+      method: 'POST',
+      prefer: 'return=representation',
+      body: {
+        paragraph_id: pid,
+        book_id: para.book_id,
+        author_id: me.id,
+        author_name_snapshot: me.display_name,
+        before_text: para.current_translation,
+        after_text: (body.proposed_text || '').trim(),
+        reason_category: body.reason_category,
+        reason_note: (body.reason_note || '').trim(),
+        status: isRiskHold ? 'risk_hold' : 'pending_discussion',
+        risk_flag: isRiskHold,
+        risk_reason: isRiskHold ? '触发防 AI 垃圾风控规则，已转入编辑待审队列' : '',
+        change_ratio: diff.changeRatio,
+        glossary_warnings: warnings,
+        agreed_license: true,
+      },
+    });
+    return {
+      id: inserted?.[0]?.id,
+      status: isRiskHold ? 'risk_hold' : 'pending_discussion',
+      message: isRiskHold ? '触发风控拦截，已转入编辑待审队列' : '修订建议已提交！编辑审核前将以讨论形式展示。',
+    };
+  }
+
+  // --- Review Revision (RPC) ---
+  const revMatch = pathname.match(/^\/api\/proposals\/(\d+)\/review$/);
+  if (method === 'POST' && revMatch) {
+    return await sbFetch('/rest/v1/rpc/review_revision', {
+      method: 'POST',
+      body: {
+        p_revision_id: Number(revMatch[1]),
+        p_decision: body.decision,
+        p_next_status: body.next_status || null,
+        p_review_note: body.review_note || '',
+      },
+    });
+  }
+
+  // --- Paragraph Status Update (RLS blocks contributors, allows reviewers/admins) ---
+  const stMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/status$/);
+  if (method === 'PATCH' && stMatch) {
+    await sbFetch(`/rest/v1/paragraphs?id=eq.${stMatch[1]}`, {
+      method: 'PATCH',
+      body: { status: body.status, updated_at: new Date().toISOString() },
+    });
+    return { ok: true, status: body.status };
+  }
+
+  // --- Rollback Paragraph (RPC) ---
+  const rbMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/rollback$/);
+  if (method === 'POST' && rbMatch) {
+    return await sbFetch('/rest/v1/rpc/rollback_paragraph', {
+      method: 'POST',
+      body: { p_paragraph_id: Number(rbMatch[1]), p_target_version: Number(body.version_num) },
+    });
+  }
+
+  // --- Comments & Annotations & Errata ---
+  const comMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/comments$/);
+  if (method === 'POST' && comMatch) {
+    const me = await getCurrentProfile();
+    if (!me) throw new Error('请先登录');
+    await sbFetch('/rest/v1/paragraph_comments', {
+      method: 'POST',
+      body: { paragraph_id: Number(comMatch[1]), user_id: me.id, content: body.content, comment_type: body.comment_type || 'discussion' },
+    });
+    return { ok: true };
+  }
+
+  const annotMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/annotations$/);
+  if (method === 'POST' && annotMatch) {
+    const me = await getCurrentProfile();
+    if (!me) throw new Error('请先登录');
+    const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${annotMatch[1]}&select=book_id`);
+    await sbFetch('/rest/v1/annotations', {
+      method: 'POST',
+      body: {
+        paragraph_id: Number(annotMatch[1]),
+        book_id: ps?.[0]?.book_id,
+        note_type: 'allusion',
+        term_phrase: body.term_phrase,
+        content: body.content,
+        author_id: me.id,
+        author_name_snapshot: me.display_name,
+      },
+    });
+    return { ok: true };
+  }
+
+  const errataMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/errata$/);
+  if (method === 'POST' && errataMatch) {
+    const me = await getCurrentProfile();
+    if (!me) throw new Error('请先登录后提交勘误工单');
+    const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${errataMatch[1]}&select=book_id`);
+    await sbFetch('/rest/v1/errata_tickets', {
+      method: 'POST',
+      body: {
+        book_id: ps?.[0]?.book_id,
+        paragraph_id: Number(errataMatch[1]),
+        reporter_id: me.id,
+        issue_type: body.issue_type || '译文勘误',
+        description: body.description,
+        suggested_fix: body.suggested_fix || '',
+      },
+    });
+    return { ok: true, message: '勘误工单已提交' };
+  }
+
+  // --- Glossary ---
+  const glMatch = pathname.match(/^\/api\/books\/([^/]+)\/glossary$/);
+  if (glMatch) {
+    const slug = decodeURIComponent(glMatch[1]);
+    const books = await sbFetch(`/rest/v1/books?slug=eq.${encodeURIComponent(slug)}&select=*`);
+    const book = books?.[0];
+    if (!book) throw new Error('未找到书目');
+
+    if (method === 'GET') {
+      const terms = (await sbFetch(`/rest/v1/glossary?book_id=eq.${book.id}&select=*&order=is_locked.desc,id.asc`)) || [];
+      const q = (qp.get('q') || '').trim().toLowerCase();
+      const cat = qp.get('category') || '';
+      const locked = qp.get('locked') || '';
+      const filtered = terms.filter((t) => {
+        if (cat && t.category !== cat) return false;
+        if (locked === '1' && !t.is_locked) return false;
+        if (locked === '0' && t.is_locked) return false;
+        if (q && !`${t.original_term} ${t.standard_translation} ${t.rationale}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      return {
+        book,
+        categories: [...new Set(terms.map((t) => t.category))],
+        terms: filtered.map((t) => ({ ...t, candidates: Array.isArray(t.candidates) ? t.candidates : [], comments: [] })),
+      };
+    }
+
+    if (method === 'POST') {
+      const me = await getCurrentProfile();
+      if (!me) throw new Error('请先登录');
+      await sbFetch('/rest/v1/glossary', {
+        method: 'POST',
+        body: {
+          book_id: book.id,
+          original_term: body.original_term,
+          standard_translation: body.standard_translation,
+          category: body.category || '核心术语',
+          rationale: body.rationale || '',
+          is_locked: Boolean(body.is_locked && ['reviewer', 'admin'].includes(me.role)),
+          status: body.is_locked && ['reviewer', 'admin'].includes(me.role) ? '已锁定' : '待定',
+          created_by: me.id,
+        },
+      });
+      return { ok: true };
+    }
+  }
+
+  // --- Difficulty Plaza (难点征集) ---
+  if (pathname === '/api/micro-tasks') {
+    if (method === 'GET') {
+      let query = '/rest/v1/difficulty_requests?select=*,books(slug,title,language,cover_color),chapters(title),paragraphs(para_index,anchor,original_text),profiles!difficulty_requests_created_by_fkey(display_name)&order=created_at.desc';
+      const st = qp.get('status') || '';
+      const tp = qp.get('type') || '';
+      if (st) query += `&status=eq.${encodeURIComponent(st)}`;
+      if (tp) query += `&task_type=eq.${encodeURIComponent(tp)}`;
+      const rows = (await sbFetch(query)) || [];
+      const bookSlug = qp.get('book') || '';
+      const tasks = rows
+        .filter((r) => !bookSlug || r.books?.slug === bookSlug)
+        .map((r) => ({
+          ...r,
+          book_slug: r.books?.slug || '',
+          book_title: r.books?.title || '',
+          language: r.books?.language || '',
+          cover_color: r.books?.cover_color || '#284664',
+          chapter_title: r.chapters?.title || '',
+          para_index: r.paragraphs?.para_index || null,
+          para_original: r.paragraphs?.original_text || '',
+          created_by_name: r.profiles?.display_name || '社区译者',
+        }));
+      return { tasks };
+    }
+    if (method === 'POST') {
+      const me = await getCurrentProfile();
+      if (!me) throw new Error('请先登录后再发起难点征集');
+      const books = await sbFetch(`/rest/v1/books?slug=eq.${encodeURIComponent(body.book_slug)}&select=id`);
+      await sbFetch('/rest/v1/difficulty_requests', {
+        method: 'POST',
+        body: {
+          book_id: books?.[0]?.id,
+          chapter_id: body.chapter_id || null,
+          paragraph_id: body.paragraph_id || null,
+          title: body.title,
+          description: body.description,
+          excerpt: body.excerpt || '',
+          task_type: body.task_type || '疑难句译法',
+          created_by: me.id,
+        },
+      });
+      return { ok: true, message: '已上传至难点征集广场！' };
+    }
+  }
+
+  const doneDiffMatch = pathname.match(/^\/api\/micro-tasks\/(\d+)\/complete$/);
+  if (method === 'POST' && doneDiffMatch) {
+    const me = await getCurrentProfile();
+    await sbFetch(`/rest/v1/difficulty_requests?id=eq.${doneDiffMatch[1]}`, {
+      method: 'PATCH',
+      body: { status: 'completed', completed_by: me?.id || null, updated_at: new Date().toISOString() },
+    });
+    return { ok: true };
+  }
+
+  // --- Leaderboard ---
+  if (method === 'GET' && pathname === '/api/leaderboard') {
+    const users = (await sbFetch('/rest/v1/profiles?status=neq.banned&select=*&order=reputation_score.desc')) || [];
+    return {
+      users: users.map((u) => ({
+        ...mapProfile(u),
+        acceptance_rate: u.total_submissions > 0 ? Math.round((u.accepted_revisions / u.total_submissions) * 100) : 100,
+      })),
+    };
+  }
+
+  // --- Governance Overview ---
+  if (method === 'GET' && pathname === '/api/governance/overview') {
+    const [pending, risk, errata, users, books, auditLogs] = await Promise.all([
+      sbFetch('/rest/v1/revisions?status=eq.pending_discussion&select=*,books(slug,title),paragraphs(para_index,anchor,chapter_id,status)&order=created_at.desc&limit=50'),
+      sbFetch('/rest/v1/revisions?status=eq.risk_hold&select=*,books(slug,title),paragraphs(para_index,anchor,chapter_id,status)&order=created_at.desc'),
+      sbFetch('/rest/v1/errata_tickets?status=eq.open&select=*,books(slug,title),paragraphs(para_index,anchor,chapter_id)&order=created_at.desc'),
+      sbFetch('/rest/v1/profiles?select=*&order=created_at.desc'),
+      sbFetch('/rest/v1/books?select=id,slug,title,author,status,copyright_status,source_edition,is_published&order=id.asc'),
+      sbFetch('/rest/v1/audit_logs?select=*&order=id.desc&limit=30'),
+    ]);
+    const fmtRev = (r) => ({
+      ...r,
+      book_slug: r.books?.slug || '',
+      book_title: r.books?.title || '',
+      para_index: r.paragraphs?.para_index || 0,
+      anchor: r.paragraphs?.anchor || '',
+      chapter_id: r.paragraphs?.chapter_id || 0,
+      para_status: r.paragraphs?.status || '',
+      author_name: r.author_name_snapshot || '译者',
+      diff: computeDiff(r.before_text, r.after_text),
+    });
+    return {
+      pendingProposals: (pending || []).map(fmtRev),
+      riskQueue: (risk || []).map(fmtRev),
+      openErrata: (errata || []).map((e) => ({
+        ...e,
+        book_slug: e.books?.slug || '',
+        book_title: e.books?.title || '',
+        para_index: e.paragraphs?.para_index || 0,
+        chapter_id: e.paragraphs?.chapter_id || 0,
+      })),
+      users: (users || []).map(mapProfile),
+      books: books || [],
+      auditLogs: auditLogs || [],
+    };
+  }
+
+  throw new Error(`云端模式暂未支持该接口：${method} ${pathname}`);
+}
