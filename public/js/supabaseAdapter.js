@@ -56,9 +56,13 @@ async function sbFetch(endpoint, { method = 'GET', body, headers = {}, prefer } 
   const sess = loadSession();
   const reqHeaders = {
     apikey: anonKey,
-    Authorization: `Bearer ${sess?.access_token || anonKey}`,
     ...headers,
   };
+  if (sess?.access_token) {
+    reqHeaders.Authorization = `Bearer ${sess.access_token}`;
+  } else if (anonKey.startsWith('eyJ')) {
+    reqHeaders.Authorization = `Bearer ${anonKey}`;
+  }
   if (body !== undefined && !reqHeaders['Content-Type']) {
     reqHeaders['Content-Type'] = 'application/json';
   }
