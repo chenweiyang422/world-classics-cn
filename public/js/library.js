@@ -336,36 +336,62 @@ export async function renderReader(root, slug, chapterId) {
             <h1>${esc(chapter.title)}</h1>
           </header>
 
-          ${paragraphs
-            .map((p) => {
-              const highlighted = highlightGlossaryTerms(p.current_translation, glossary);
-              const noteRefs = (p.annotations || [])
-                .map(
-                  (a, idx) =>
-                    `<sup class="note-ref" data-para-id="${p.id}" data-annot-idx="${idx}" title="${esc(a.term_phrase)}">${idx + 1}</sup>`
-                )
-                .join('');
-              const hoverTools = `
+          ${
+            paragraphs.length
+              ? paragraphs
+                  .map((p) => {
+                    const highlighted = highlightGlossaryTerms(p.current_translation, glossary);
+                    const noteRefs = (p.annotations || [])
+                      .map(
+                        (a, idx) =>
+                          `<sup class="note-ref" data-para-id="${p.id}" data-annot-idx="${idx}" title="${esc(a.term_phrase)}">${idx + 1}</sup>`
+                      )
+                      .join('');
+                    const hoverTools = `
                 <div class="reader-para-hover-actions">
                   <a class="reader-micro-btn" href="#/workbench/${encodeURIComponent(book.slug)}/${chapter.id}?para=${p.id}">校译</a>
                   <button type="button" class="reader-micro-btn" data-errata-para="${p.id}">勘误</button>
                 </div>`;
 
-              if (mode === 'bilingual') {
-                return `
+                    if (mode === 'bilingual') {
+                      return `
                   <div class="reader-pair" id="rd-p-${p.id}">
                     <div class="reader-orig">${esc(p.original_text)}</div>
                     <div class="reader-trans">${highlighted}${noteRefs}</div>
                     ${hoverTools}
                   </div>`;
-              }
-              return `
+                    }
+                    return `
                 <div class="reader-para" id="rd-p-${p.id}">
                   <div class="reader-trans">${highlighted}${noteRefs}</div>
                   ${hoverTools}
                 </div>`;
-            })
-            .join('')}
+                  })
+                  .join('')
+              : `
+                <div class="empty-state" style="font-family:var(--font-sans);padding:56px 20px">
+                  <div class="font-serif" style="font-size:19px;color:var(--ink);margin-bottom:8px">
+                    ${state.user ? '本章节尚未导入云端正文段落' : '本章节尚无已定稿译文'}
+                  </div>
+                  <p class="text-sm text-muted" style="max-width:440px;margin:0 auto 20px;line-height:1.7">
+                    ${
+                      state.user && state.user.role === 'admin'
+                        ? '当前云端仅导入了部分试点样板章节。你可以前往「编辑 / 治理台 → 书目版权与上架」一键导入全量书库（corpus.json），导入后即可阅读全部 14 部名著的 98 个章节。'
+                        : state.user
+                          ? '本章节正在等待管理员导入初译段落，你可以先返回目录阅读其他已上线章节。'
+                          : '未登录访客仅可阅读已定稿章节；登录后可浏览初校与待校段落并参与社区精校。'
+                    }
+                  </p>
+                  <div class="flex-row" style="justify-content:center">
+                    <a class="btn btn-sm" href="#/book/${encodeURIComponent(book.slug)}">返回本书目录</a>
+                    ${
+                      state.user && state.user.role === 'admin'
+                        ? `<a class="btn btn-sm btn-primary" href="#/governance">前往治理台导入全量书库 →</a>`
+                        : `<a class="btn btn-sm btn-primary" href="#/book/poetics">先读已定稿样板书《诗学》</a>`
+                    }
+                  </div>
+                </div>`
+          }
 
           <div class="flex-between mt-16" style="padding-top:28px;border-top:1px solid var(--border);font-family:var(--font-sans)">
             <div class="flex-row">
@@ -404,6 +430,15 @@ export async function renderReader(root, slug, chapterId) {
       stylePop.style.display = styleMenuOpen ? 'flex' : 'none';
     };
     stylePop.onclick = (e) => e.stopPropagation();
+    const onDocClick = () => {
+      if (styleMenuOpen) {
+        styleMenuOpen = false;
+        const pop = document.getElementById('rd-style-popover');
+        if (pop) pop.style.display = 'none';
+      }
+    };
+    document.addEventListener('click', onDocClick, { once: false });
+    window.addEventListener('hashchange', () => document.removeEventListener('click', onDocClick), { once: true });
 
     root.querySelectorAll('[data-rd-theme]').forEach((b) => {
       b.onclick = () => {
