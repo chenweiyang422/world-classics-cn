@@ -140,26 +140,47 @@ export function openDrawer(title, bodyHtml) {
       <div>${bodyHtml}</div>
     </aside>
   `;
-  const close = () => { root.innerHTML = ''; };
+  const onKey = (e) => {
+    if (e.key === 'Escape') close();
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onKey);
+    root.innerHTML = '';
+  };
+  document.addEventListener('keydown', onKey);
   document.getElementById('drawer-close-bg').onclick = close;
   document.getElementById('drawer-close-btn').onclick = close;
+  return close;
 }
 
-export function openModal(title, bodyHtml) {
+export function openModal(title, bodyHtml, opts = {}) {
   const root = document.getElementById('modal-root');
+  const modalClass = opts.modalClass ? `modal ${opts.modalClass}` : 'modal';
   root.innerHTML = `
     <div class="overlay" id="modal-overlay">
-      <div class="modal" role="dialog" aria-modal="true">
-        <div class="flex-between mb-12" style="padding-bottom:10px;border-bottom:1px solid var(--border)">
-          <h3 class="panel-title">${esc(title)}</h3>
-          <button class="btn btn-sm" id="modal-close-btn">关闭 ✕</button>
-        </div>
+      <div class="${modalClass}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        ${
+          opts.hideHeader
+            ? ''
+            : `<div class="flex-between mb-12" style="padding-bottom:10px;border-bottom:1px solid var(--border)">
+                 <h3 class="panel-title">${esc(title)}</h3>
+                 <button type="button" class="btn btn-sm" id="modal-close-btn">关闭 ✕</button>
+               </div>`
+        }
         <div id="modal-body">${bodyHtml}</div>
       </div>
     </div>
   `;
-  const close = () => { root.innerHTML = ''; };
-  document.getElementById('modal-close-btn').onclick = close;
+  const onKey = (e) => {
+    if (e.key === 'Escape') close();
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onKey);
+    root.innerHTML = '';
+  };
+  document.addEventListener('keydown', onKey);
+  const closeBtn = document.getElementById('modal-close-btn');
+  if (closeBtn) closeBtn.onclick = close;
   document.getElementById('modal-overlay').onclick = (e) => {
     if (e.target.id === 'modal-overlay') close();
   };
