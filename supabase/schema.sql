@@ -390,6 +390,11 @@ CREATE POLICY "paragraphs_editor_update" ON public.paragraphs
   USING (public.is_reviewer_or_admin())
   WITH CHECK (public.is_reviewer_or_admin());
 
+DROP POLICY IF EXISTS "paragraphs_admin_insert" ON public.paragraphs;
+CREATE POLICY "paragraphs_admin_insert" ON public.paragraphs
+  FOR INSERT TO authenticated
+  WITH CHECK (public.current_user_role() = 'admin');
+
 -- 3.5 revisions 策略（只增不改留痕；contributor 只能插入待审建议，审核由编辑执行）
 DROP POLICY IF EXISTS "revisions_read" ON public.revisions;
 CREATE POLICY "revisions_read" ON public.revisions
