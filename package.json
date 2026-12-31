@@ -1,0 +1,12 @@
+{
+  "name": "world-classics-translation-platform",
+  "version": "1.0.0",
+  "description": "世界名著校译工程 · AI 辅助初译 + 人类社区精校线上协作平台",
+  "scripts": {
+    "start": "node src/server.js",
+    "seed": "node scripts/seed_db.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

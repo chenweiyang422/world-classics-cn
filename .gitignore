@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Dependencies
+node_modules/
+
+# Generated data & live SQLite database files
+data/classics.db
+data/classics.db-shm
+data/classics.db-wal
+data/corpus.json
+data/raw_pdfs.json
+
+# Logs
+*.log
