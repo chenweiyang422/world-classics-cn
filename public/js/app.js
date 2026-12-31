@@ -104,7 +104,7 @@ function renderTopbar(currentRoute) {
     </div>
   `;
 
-  document.getElementById('open-account-btn').onclick = openAccountModal;
+  document.getElementById('open-account-btn').onclick = () => openAccountModal();
 
   const searchInput = document.getElementById('topbar-search-input');
   const filterBtn = document.getElementById('topbar-filter-toggle');
@@ -300,7 +300,7 @@ function openCloudProfileModal(initialFocus = '') {
 }
 
 function openCloudAuthModal(initialTab = 'login') {
-  let mode = initialTab; // 'login' | 'magic' | 'register' | 'reset'
+  let mode = ['login', 'magic', 'register', 'reset'].includes(initialTab) ? initialTab : 'login';
   let cooldownTimer = null;
 
   const close = openModal(
@@ -584,10 +584,11 @@ function openCloudAuthModal(initialTab = 'login') {
 }
 
 function openAccountModal(initialMode = 'login') {
+  const modeStr = typeof initialMode === 'string' ? initialMode : 'login';
   const u = state.user;
   if (isCloudMode()) {
-    if (u) openCloudProfileModal(initialMode);
-    else openCloudAuthModal(initialMode);
+    if (u) openCloudProfileModal(modeStr);
+    else openCloudAuthModal(modeStr);
     return;
   }
 
