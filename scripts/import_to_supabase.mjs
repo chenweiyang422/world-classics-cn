@@ -116,19 +116,24 @@ async function main() {
       const chapterId = chRow.id;
 
       // Batch upsert paragraphs in chunks of 100
+      const hasTranslation = b.has_translation !== false && Boolean(b.pdf);
       for (let i = 0; i < ch.paragraphs.length; i += 100) {
         const chunk = ch.paragraphs.slice(i, i + 100);
-        const rows = chunk.map((p) => ({
-          book_id: bookId,
-          chapter_id: chapterId,
-          para_index: p.para_index,
-          anchor: p.anchor || null,
-          original_text: p.original_text,
-          ai_draft: p.ai_draft,
-          current_translation: p.ai_draft,
-          status: isFinalized ? '已定稿' : ch.chapter_index === 1 && p.para_index <= 3 ? '已定稿' : '待初校',
-          current_version: 1,
-        }));
+        const rows = chunk.map((p) => {
+          const tr = hasTranslation ? (p.current_translation || p.ai_draft || '') : '';
+          const ai = hasTranslation ? (p.ai_draft || '') : '';
+          return {
+            book_id: bookId,
+            chapter_id: chapterId,
+            para_index: p.para_index,
+            anchor: p.anchor || null,
+            original_text: p.original_text,
+            ai_draft: ai,
+            current_translation: tr,
+            status: !hasTranslation ? '待初校' : isFinalized ? '已定稿' : ch.chapter_index === 1 && p.para_index <= 3 ? '已定稿' : '待初校',
+            current_version: 1,
+          };
+        });
         const insertedParas = await sbRest('/paragraphs?on_conflict=chapter_id,para_index', {
           method: 'POST',
           prefer: 'resolution=merge-duplicates,return=representation',

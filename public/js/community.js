@@ -10,7 +10,7 @@ import {
   openDrawer,
   openModal,
 } from './api.js';
-import { importCorpusToCloud } from './supabaseAdapter.js';
+import { importCorpusToCloud, syncBuiltInCorpusToCloud } from './supabaseAdapter.js';
 
 const isEditor = () => state.user && (state.user.role === 'reviewer' || state.user.role === 'admin');
 const isAdmin = () => state.user && state.user.role === 'admin';
@@ -1097,14 +1097,16 @@ export async function renderGovernance(root) {
           state.cloudMode
             ? `
         <div class="panel mb-12">
-          <div class="flex-between">
+          <div class="flex-between" style="flex-wrap:wrap;gap:12px">
             <div>
-              <div style="font-weight:700;font-size:15px" class="font-serif">一键导入全量书库数据（corpus.json）</div>
-              <div class="text-sm text-muted mt-8">选择本地生成的 <code>platform/data/corpus.json</code>，直接通过管理员权限将全部 14 部名著、98 章节、8,494 对齐段落与 460 条术语同步至云端数据库。</div>
+              <div style="font-weight:700;font-size:15px" class="font-serif">全量书库云端数据库同步</div>
+              <div class="text-sm text-muted mt-8">全站 91 部名著（14 部双语已译 + 77 部纯原文原著）均已支持直接阅读。点击下方按钮可将段落批量写入 Supabase 数据库以开启全站协作校译。</div>
             </div>
-            <div class="flex-row">
+            <div class="flex-row" style="flex-wrap:wrap">
+              <button type="button" class="btn btn-primary btn-sm" id="gov-sync-translated-btn">同步 14 部已译名著入库</button>
+              <button type="button" class="btn btn-sm" id="gov-sync-all-btn">同步全部 91 部书库入库</button>
               <input type="file" id="gov-corpus-file" accept=".json,application/json" style="display:none" />
-              <button type="button" class="btn btn-primary btn-sm" id="gov-import-corpus-btn">选择 corpus.json 并导入</button>
+              <button type="button" class="btn btn-sm" id="gov-import-corpus-btn">导入自定义 JSON</button>
             </div>
           </div>
           <div id="gov-import-progress" class="mt-8 text-sm text-muted" style="display:none"></div>
@@ -1136,9 +1138,37 @@ export async function renderGovernance(root) {
           </table>
         </div>`;
 
+      const syncTransBtn = document.getElementById('gov-sync-translated-btn');
+      const syncAllBtn = document.getElementById('gov-sync-all-btn');
       const importBtn = document.getElementById('gov-import-corpus-btn');
       const fileInp = document.getElementById('gov-corpus-file');
       const progEl = document.getElementById('gov-import-progress');
+
+      const runBuiltInSync = async (onlyTranslated, triggerBtn) => {
+        const btns = [syncTransBtn, syncAllBtn, importBtn].filter(Boolean);
+        btns.forEach((b) => (b.disabled = true));
+        progEl.style.display = 'block';
+        progEl.textContent = '正在读取站点内置原著分片索引…';
+        try {
+          const res = await syncBuiltInCorpusToCloud({
+            onlyTranslated,
+            onProgress: (p) => {
+              progEl.textContent = `正在同步 [${p.bookIndex}/${p.totalBooks}]《${p.bookTitle}》 · 已写入 ${p.importedParas} 段 / 新增术语 ${p.importedGlossary} 条…`;
+            },
+          });
+          progEl.innerHTML = `<span style="color:var(--sage);font-weight:600">✅ 云端同步完成！共处理 ${res.totalBooks} 部书、同步 ${res.importedParas} 个段落、新增 ${res.importedGlossary} 条术语。</span>`;
+          toast(`云端同步完成（${res.totalBooks} 部书 / ${res.importedParas} 段）！`, 'success');
+        } catch (err) {
+          progEl.innerHTML = `<span style="color:var(--danger)">同步失败：${esc(err.message)}</span>`;
+          toast(err.message, 'error');
+        } finally {
+          btns.forEach((b) => (b.disabled = false));
+        }
+      };
+
+      if (syncTransBtn) syncTransBtn.onclick = () => runBuiltInSync(true, syncTransBtn);
+      if (syncAllBtn) syncAllBtn.onclick = () => runBuiltInSync(false, syncAllBtn);
+
       if (importBtn && fileInp) {
         importBtn.onclick = () => fileInp.click();
         fileInp.onchange = async () => {

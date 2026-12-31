@@ -10,6 +10,7 @@ import {
   openDrawer,
   openModal,
 } from './api.js';
+import { syncChapterShardToCloud } from './supabaseAdapter.js';
 
 const ALL_STATUSES = ['待初校', '术语待定', '已初校', '争议中', '已定稿'];
 const REASON_CATEGORIES = [
@@ -78,6 +79,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
   function renderShell() {
     const { book, chapter, chapters, total, paragraphs, glossary } = chapterData;
     const glossaryById = new Map(glossary.map((g) => [String(g.id), g]));
+    const hasAnyAiDraft = paragraphs.some((p) => String(p.ai_draft || '').trim().length > 0);
 
     root.innerHTML = `
       <div class="wb-toolbar">
@@ -94,7 +96,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
           </div>
           <div class="flex-row">
             <input type="search" id="wb-search" class="input" placeholder="检索本章段落…" value="${esc(searchQ)}" style="width:165px;padding:5px 10px;font-size:13px;border-radius:999px" />
-            <button class="btn btn-sm ${showAiCompare ? 'btn-indigo' : ''}" id="wb-toggle-ai" title="在译文栏中显示与 AI 初译草稿的差异">AI 对比</button>
+            ${hasAnyAiDraft ? `<button class="btn btn-sm ${showAiCompare ? 'btn-indigo' : ''}" id="wb-toggle-ai" title="在译文栏中显示与 AI 初译草稿的差异">AI 对比</button>` : ''}
             <a class="btn btn-sm" href="#/glossary/${encodeURIComponent(book.slug)}">术语</a>
             <a class="btn btn-sm" href="#/read/${encodeURIComponent(book.slug)}/${chapter.id}">阅读</a>
           </div>
@@ -117,8 +119,10 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
               ? paragraphs
                   .map((p) => {
                     const isSel = p.id === selectedParaId && inspectorOpen;
-                    const transHtml =
-                      showAiCompare && p.current_translation !== p.ai_draft
+                    const hasTrans = String(p.current_translation || '').trim().length > 0;
+                    const transHtml = !hasTrans
+                      ? `<span class="wb-untranslated-hint">（暂未翻译 · 点击右侧填写首版中文译文）</span>`
+                      : showAiCompare && p.ai_draft && p.current_translation !== p.ai_draft
                         ? `<span class="diff-del">${esc(p.ai_draft)}</span><br><span class="diff-ins">${esc(p.current_translation)}</span>`
                         : highlightGlossaryTerms(p.current_translation, glossary);
                     return `
@@ -174,11 +178,14 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         loadChapter();
       }, 240);
     };
-    document.getElementById('wb-toggle-ai').onclick = () => {
-      showAiCompare = !showAiCompare;
-      renderShell();
-      if (selectedParaId && inspectorOpen) loadInspector(selectedParaId);
-    };
+    const aiToggleBtn = document.getElementById('wb-toggle-ai');
+    if (aiToggleBtn) {
+      aiToggleBtn.onclick = () => {
+        showAiCompare = !showAiCompare;
+        renderShell();
+        if (selectedParaId && inspectorOpen) loadInspector(selectedParaId);
+      };
+    }
 
     const prevBtn = document.getElementById('wb-prev');
     if (prevBtn) prevBtn.onclick = () => { offset = Math.max(0, offset - limit); loadChapter(); window.scrollTo(0, 0); };
@@ -347,15 +354,33 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     const lockedForContributor = p.status === '已定稿' && state.user && state.user.role === 'contributor';
 
     let formHtml = '';
-    if (!canContribute()) {
-      formHtml = `<div class="text-sm text-muted mb-12" style="padding:10px 0;border-bottom:1px solid var(--border)">当前为访客浏览模式；点击右上角登录或切换为贡献者即可提交修订建议。</div>`;
+    if (p._static) {
+      formHtml = `
+        <div class="mb-12" style="padding:12px 0;border-bottom:1px solid var(--border)">
+          <div class="text-sm" style="font-weight:600;margin-bottom:6px">本章当前为原著只读预览</div>
+          <p class="text-sm text-muted" style="margin:0 0 10px;line-height:1.7">
+            ${
+              state.user?.role === 'admin'
+                ? '本章节原文已就绪，点击下方按钮即可一键写入云端数据库并立即开放社区翻译与修订留痕。'
+                : '本章节原文已开放阅读，正在等待管理员激活云端数据库协作表后提交首译或修订。'
+            }
+          </p>
+          ${
+            state.user?.role === 'admin'
+              ? `<button type="button" class="btn btn-primary btn-sm" id="wb-activate-chapter-btn">激活本章云端校译（同步入库）</button>`
+              : ''
+          }
+        </div>`;
+    } else if (!canContribute()) {
+      formHtml = `<div class="text-sm text-muted mb-12" style="padding:10px 0;border-bottom:1px solid var(--border)">当前为访客浏览模式；点击右上角登录或切换为贡献者即可提交${p.current_translation ? '修订建议' : '首版中文译文'}。</div>`;
     } else if (lockedForContributor) {
       formHtml = `<div class="text-sm text-muted mb-12" style="padding:10px 0;border-bottom:1px solid var(--border)">本段已定稿锁定；如有微瑕，请在「状态/勘误」中提交勘误工单。</div>`;
     } else {
+      const isFirstTrans = !String(p.current_translation || '').trim();
       formHtml = `
         <div class="mb-12" style="padding-bottom:14px;border-bottom:1px solid var(--border)">
           ${state.user.is_throttled ? `<div class="alert alert-danger text-sm">当前账号处于风控限流期，提交将进入编辑待审队列。</div>` : ''}
-          <textarea class="textarea font-serif" id="prop-text" rows="5" style="background:var(--surface)">${esc(p.current_translation)}</textarea>
+          <textarea class="textarea font-serif" id="prop-text" rows="5" style="background:var(--surface)" placeholder="${isFirstTrans ? '对照左侧原文，撰写首版中文译文…' : '编辑译文内容…'}">${esc(p.current_translation)}</textarea>
           <div id="prop-live-check" class="mt-8"></div>
 
           <div class="reason-chips" id="reason-chips">
@@ -364,7 +389,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
             ).join('')}
           </div>
 
-          <input type="text" class="input" id="prop-note" style="width:100%;font-size:13px" placeholder="简述修改依据（选填；大改幅建议至少 8 字）" />
+          <input type="text" class="input" id="prop-note" style="width:100%;font-size:13px" placeholder="${isFirstTrans ? '首译说明或术语备注（选填）' : '简述修改依据（选填；大改幅建议至少 8 字）'}" />
 
           ${
             !state.user.agreed_license
@@ -377,7 +402,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
 
           <div class="flex-between mt-8">
             <span class="text-sm text-muted">审核前以讨论形式展示</span>
-            <button class="btn btn-primary btn-sm" id="prop-submit-btn">提交修订</button>
+            <button class="btn btn-primary btn-sm" id="prop-submit-btn">${isFirstTrans ? '提交首译' : '提交修订'}</button>
           </div>
         </div>
       `;
@@ -430,6 +455,28 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       : `<div class="text-sm text-muted" style="padding:18px 0">暂无修订建议。</div>`;
 
     tabRoot.innerHTML = `${formHtml}${listHtml}`;
+
+    const actBtn = document.getElementById('wb-activate-chapter-btn');
+    if (actBtn) {
+      actBtn.onclick = async () => {
+        actBtn.disabled = true;
+        actBtn.textContent = '正在同步章节至云端数据库…';
+        try {
+          const res = await syncChapterShardToCloud(p.book_id, p.chapter_id, p.book_slug, p.chapter_index);
+          toast(`已激活本章云端校译（同步 ${res.count} 段）`, 'success');
+          if (res.chapterId && Number(res.chapterId) !== Number(chapterId)) {
+            location.hash = `#/workbench/${encodeURIComponent(p.book_slug)}/${res.chapterId}`;
+            return;
+          }
+          selectedParaId = null;
+          await loadChapter();
+        } catch (err) {
+          toast(err.message, 'error');
+          actBtn.disabled = false;
+          actBtn.textContent = '激活本章云端校译（同步入库）';
+        }
+      };
+    }
 
     const textEl = document.getElementById('prop-text');
     const noteEl = document.getElementById('prop-note');

@@ -366,14 +366,14 @@ CREATE POLICY "chapters_editor_write" ON public.chapters
   WITH CHECK (public.is_reviewer_or_admin());
 
 -- 3.4 paragraphs 策略（严格落实第二阶段文档要求！）
--- • 未登录访客 (anon): 仅允许读取已发布书目中的「已定稿」段落
+-- • 未登录访客 (anon): 允许读取已发布书目中的「已定稿」段落，以及未译原著的纯原文段落（无未审草稿译文）
 -- • 已登录校对者/编辑/管理员: 可读取已发布书目的全部段落以便校对
 -- • 仅 reviewer / admin 可更新段落正文与定稿状态，普通 contributor 严禁直接修改 paragraphs！
 DROP POLICY IF EXISTS "paragraphs_anon_read_finalized" ON public.paragraphs;
 CREATE POLICY "paragraphs_anon_read_finalized" ON public.paragraphs
   FOR SELECT TO anon
   USING (
-    status = '已定稿'
+    (status = '已定稿' OR (current_translation = '' AND ai_draft = ''))
     AND EXISTS (SELECT 1 FROM public.books b WHERE b.id = paragraphs.book_id AND b.is_published = TRUE)
   );
 

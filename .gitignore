@@ -18,7 +18,9 @@ data/classics.db
 data/classics.db-shm
 data/classics.db-wal
 data/corpus.json
+data/corpus_translated_14.json
 data/raw_pdfs.json
+public/corpus/
 
 # Logs
 *.log

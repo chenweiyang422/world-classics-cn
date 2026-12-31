@@ -103,47 +103,55 @@ function main() {
       bookParasIndex[b.slug] = [];
 
       const isFinalizedBook = b.status === '已定稿';
+      const hasTranslation = b.has_translation !== false && Boolean(b.pdf);
 
       for (const ch of b.chapters) {
         const chStatus = isFinalizedBook
           ? '已定稿'
           : (b.status === '筹备中' ? '待初校' : (ch.chapter_index === 1 ? '校对中' : '待初校'));
-        const chRes = insertChapter.run(bookId, ch.chapter_index, ch.title, ch.start_page, ch.end_page, chStatus);
+        const chRes = insertChapter.run(bookId, ch.chapter_index, ch.title, ch.start_page || 0, ch.end_page || 0, chStatus);
         const chapterId = Number(chRes.lastInsertRowid);
 
         for (const p of ch.paragraphs) {
-          // Give realistic initial paragraph status distribution
+          // Give realistic initial paragraph status distribution (only for translated books!)
           let pStatus = '待初校';
           let lockedBy = null;
           let curVer = 1;
-          if (isFinalizedBook) {
-            pStatus = '已定稿';
-            lockedBy = userIds.editor_chen;
-          } else if (b.status === '校对中' && ch.chapter_index === 1) {
-            if (p.para_index <= 3) {
+          const aiText = hasTranslation ? (p.ai_draft || '') : '';
+          const curTrans = hasTranslation ? (p.current_translation || p.ai_draft || '') : '';
+
+          if (hasTranslation) {
+            if (isFinalizedBook) {
               pStatus = '已定稿';
               lockedBy = userIds.editor_chen;
-            } else if (p.para_index <= 7) {
-              pStatus = '已初校';
-            } else if (p.para_index === 8) {
-              pStatus = '术语待定';
+            } else if (b.status === '校对中' && ch.chapter_index === 1) {
+              if (p.para_index <= 3) {
+                pStatus = '已定稿';
+                lockedBy = userIds.editor_chen;
+              } else if (p.para_index <= 7) {
+                pStatus = '已初校';
+              } else if (p.para_index === 8) {
+                pStatus = '术语待定';
+              }
             }
           }
 
           const pRes = insertPara.run(
             bookId, chapterId, p.para_index, p.anchor || null,
-            p.original_text, p.ai_draft, p.ai_draft, pStatus, curVer, lockedBy
+            p.original_text, aiText, curTrans, pStatus, curVer, lockedBy
           );
           const paraId = Number(pRes.lastInsertRowid);
 
-          // Initial AI draft version (v1)
-          insertVer.run(paraId, 1, p.ai_draft, null, null, 'AI初译草稿', '系统按原著自然段切分并生成的初始译稿底本');
+          // Initial AI draft version (v1) only for translated books
+          if (hasTranslation && aiText) {
+            insertVer.run(paraId, 1, aiText, null, null, 'AI初译草稿', '系统按原著自然段切分并生成的初始译稿底本');
+          }
 
           // If finalized or already proofread in chapter 1, add a realistic v2 approved human review record for the first 2 paragraphs
-          if ((pStatus === '已定稿' && ch.chapter_index === 1 && p.para_index <= 2) || (isFinalizedBook && ch.chapter_index === 1 && p.para_index <= 3)) {
+          if (hasTranslation && ((pStatus === '已定稿' && ch.chapter_index === 1 && p.para_index <= 2) || (isFinalizedBook && ch.chapter_index === 1 && p.para_index <= 3))) {
             db.prepare('UPDATE paragraphs SET current_version = 2 WHERE id = ?').run(paraId);
             insertVer.run(
-              paraId, 2, p.ai_draft,
+              paraId, 2, curTrans,
               userIds.translator_lin, userIds.editor_chen,
               '优化现代汉语语体',
               '核对原著语义与术语对照表一致，句读流畅，编辑终审通过。'

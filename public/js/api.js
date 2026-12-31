@@ -65,6 +65,20 @@ export function statusBadge(status) {
   return `<span class="badge badge-${esc(status)}">${esc(status)}</span>`;
 }
 
+export function isOriginalOnlyBook(book) {
+  if (!book) return false;
+  if (book.has_translation === false) return true;
+  if (book.has_translation === true) return false;
+  return !book.pdf_filename && book.status === '筹备中';
+}
+
+export function bookStatusBadge(book) {
+  if (isOriginalOnlyBook(book)) {
+    return `<span class="badge badge-仅原文">仅原文 · 待译</span>`;
+  }
+  return statusBadge(book.status);
+}
+
 export function renderDiffHtml(diffObj) {
   if (!diffObj || !Array.isArray(diffObj.segments)) return '';
   return diffObj.segments

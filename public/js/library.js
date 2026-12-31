@@ -1,4 +1,4 @@
-import { api, esc, state, statusBadge, toast, highlightGlossaryTerms, openDrawer, openModal } from './api.js';
+import { api, esc, state, statusBadge, bookStatusBadge, isOriginalOnlyBook, toast, highlightGlossaryTerms, openDrawer, openModal } from './api.js';
 
 // ============================================================
 // 1. Public Library Home (Minimalist Book Cards — Search & Filters live in Topbar)
@@ -35,7 +35,7 @@ export async function renderLibrary(root) {
           <div class="book-card-cover">
             <div class="book-card-top">
               <span class="book-card-lang">${esc(b.language)}</span>
-              ${statusBadge(b.status)}
+              ${bookStatusBadge(b)}
             </div>
             <div class="book-card-center">
               <h3 class="book-title">${esc(b.title)}</h3>
@@ -57,7 +57,20 @@ export async function renderLibrary(root) {
       if (v) qs.set(k, v);
     }
     const data = await api(`/api/books?${qs.toString()}`);
-    if (data.facets) state.libraryFacets = data.facets;
+    if (data.facets) {
+      state.libraryFacets = data.facets;
+      const fillSelect = (id, label, items, cur) => {
+        const sel = document.getElementById(id);
+        if (!sel) return;
+        sel.innerHTML = `<option value="">${label}</option>${(items || [])
+          .map((v) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(v)}</option>`)
+          .join('')}`;
+      };
+      fillSelect('tb-f-era', '全部时代', data.facets.eras, state.libraryFilters.era);
+      fillSelect('tb-f-category', '全部类型', data.facets.categories, state.libraryFilters.category);
+      fillSelect('tb-f-language', '全部原著语种', data.facets.languages, state.libraryFilters.language);
+      fillSelect('tb-f-status', '全部进度', data.facets.statuses, state.libraryFilters.status);
+    }
 
     root.innerHTML = `
       <div class="container" style="padding-top:24px">
@@ -107,6 +120,7 @@ export async function renderBookDetail(root, slug, queryParams) {
   const totalParas = statusBreakdown.reduce((a, b) => a + b.count, 0);
   const countMap = Object.fromEntries(statusBreakdown.map((s) => [s.status, s.count]));
   const firstChapterId = chapters[0]?.id;
+  const origOnly = isOriginalOnlyBook(book);
 
   root.innerHTML = `
     <div class="container">
@@ -118,7 +132,7 @@ export async function renderBookDetail(root, slug, queryParams) {
         <div class="book-hero-banner" style="background:linear-gradient(135deg, ${esc(book.cover_color)} 0%, #1F1D1A 100%)">
           <div>
             <div class="flex-row mb-8">
-              ${statusBadge(book.status)}
+              ${bookStatusBadge(book)}
               <span class="badge" style="background:rgba(255,255,255,0.16);color:#fff">${esc(book.language)}</span>
               <span class="badge" style="background:rgba(255,255,255,0.16);color:#fff">${esc(book.era)} · ${esc(book.category)}</span>
             </div>
@@ -127,26 +141,34 @@ export async function renderBookDetail(root, slug, queryParams) {
             <div style="margin-top:8px;opacity:0.9;font-size:14px">${esc(book.author)}（${esc(book.author_original)}，${esc(book.author_dates)}）</div>
           </div>
           <div class="flex-row">
-            ${firstChapterId ? `<a class="btn" style="background:#FAF7F2;color:#1E1B18" href="#/read/${encodeURIComponent(book.slug)}/${firstChapterId}">纯净阅读</a>` : ''}
-            ${firstChapterId ? `<a class="btn btn-primary" href="#/workbench/${encodeURIComponent(book.slug)}/${firstChapterId}">打开双栏审校台</a>` : ''}
+            ${firstChapterId ? `<a class="btn" style="background:#FAF7F2;color:#1E1B18" href="#/read/${encodeURIComponent(book.slug)}/${firstChapterId}">${origOnly ? '阅读原文' : '纯净阅读'}</a>` : ''}
+            ${firstChapterId ? `<a class="btn btn-primary" href="#/workbench/${encodeURIComponent(book.slug)}/${firstChapterId}">${origOnly ? '参与首译' : '打开双栏审校台'}</a>` : ''}
             <a class="btn" style="background:rgba(255,255,255,0.14);color:#fff;border-color:rgba(255,255,255,0.3)" href="#/glossary/${encodeURIComponent(book.slug)}">术语表（${glossaryCount}）</a>
           </div>
         </div>
 
         <div style="padding:14px 26px;background:var(--bg);border-top:1px solid var(--border)" class="flex-between">
           <div class="flex-row text-sm">
-            <span>全书 <strong>${chapters.length}</strong> 章 · <strong>${totalParas}</strong> 对齐段落</span>
+            <span>全书 <strong>${chapters.length}</strong> 章 · <strong>${totalParas}</strong> ${origOnly ? '原文段落' : '对齐段落'}</span>
             <span>·</span>
-            ${['已定稿', '已初校', '术语待定', '争议中', '待初校']
-              .map((st) => `${statusBadge(st)} <strong>${countMap[st] || 0}</strong>`)
-              .join(' ')}
+            ${
+              origOnly
+                ? `<span class="badge badge-仅原文">仅收录原文 · 暂未进行 AI 翻译</span>`
+                : ['已定稿', '已初校', '术语待定', '争议中', '待初校']
+                    .map((st) => `${statusBadge(st)} <strong>${countMap[st] || 0}</strong>`)
+                    .join(' ')
+            }
           </div>
-          <div class="flex-row">
-            <span class="text-sm text-muted">开放导出：</span>
-            <a class="btn btn-xs" href="/api/books/${encodeURIComponent(book.slug)}/export?format=md" target="_blank">Markdown 译本</a>
-            <a class="btn btn-xs" href="/api/books/${encodeURIComponent(book.slug)}/export?format=html&bilingual=1" target="_blank">双语对照 HTML</a>
-            <a class="btn btn-xs" href="/api/books/${encodeURIComponent(book.slug)}/export?format=json" target="_blank">结构化 JSON</a>
-          </div>
+          ${
+            !state.cloudMode
+              ? `<div class="flex-row">
+                  <span class="text-sm text-muted">开放导出：</span>
+                  <a class="btn btn-xs" href="/api/books/${encodeURIComponent(book.slug)}/export?format=md" target="_blank">Markdown 译本</a>
+                  <a class="btn btn-xs" href="/api/books/${encodeURIComponent(book.slug)}/export?format=html&bilingual=1" target="_blank">双语对照 HTML</a>
+                  <a class="btn btn-xs" href="/api/books/${encodeURIComponent(book.slug)}/export?format=json" target="_blank">结构化 JSON</a>
+                </div>`
+              : ''
+          }
         </div>
       </section>
 
@@ -154,7 +176,7 @@ export async function renderBookDetail(root, slug, queryParams) {
         <section class="panel">
           <div class="panel-header">
             <h2 class="panel-title">书目透明度与版权合规信息</h2>
-            <span class="badge badge-已定稿">MVP 准入核验档案</span>
+            <span class="badge badge-已定稿">公有领域准入档案</span>
           </div>
           <dl class="info-kv">
             <dt>原著作者生卒</dt>
@@ -166,8 +188,12 @@ export async function renderBookDetail(root, slug, queryParams) {
               ${esc(book.source_edition)}
               ${book.source_url && book.source_url.startsWith('http') ? `<br><a href="${esc(book.source_url)}" target="_blank" rel="noopener">${esc(book.source_url)} ↗</a>` : book.source_url ? `<br><span class="text-muted">本地对照底本：${esc(book.source_url)}</span>` : ''}
             </dd>
-            <dt>AI 初译来源</dt>
-            <dd><code>translation/${esc(book.pdf_filename)}</code>（${book.page_count} 页）</dd>
+            <dt>${origOnly ? '翻译状态' : 'AI 初译来源'}</dt>
+            <dd>${
+              origOnly
+                ? '暂未进行 AI 翻译 · 仅展示公有领域原著全文，欢迎社区译者直接参与人工首译。'
+                : `<code>translation/${esc(book.pdf_filename)}</code>（${book.page_count} 页）`
+            }</dd>
             <dt>知识共享协议</dt>
             <dd><strong>${esc(book.license_name)}</strong> —— 所有社区提交的译文修订、术语卡与典故注疏均按此开放共享协议公益发布；审核前以“讨论”形式展示，经编辑审核后合入正式译本。</dd>
             <dt>术语锁控状态</dt>
@@ -252,12 +278,12 @@ export async function renderBookDetail(root, slug, queryParams) {
                     ${ch.disputed_paragraphs > 0 ? `<span class="badge badge-争议中">争议 ${ch.disputed_paragraphs}</span>` : ''}
                   </div>
                   <div class="text-sm text-muted mt-8">
-                    共 ${ch.total_paragraphs} 段 · 已定稿 ${ch.finalized_paragraphs}（${pct}%） · 已初校 ${ch.proofread_paragraphs} · PDF p.${ch.start_page}–${ch.end_page}
+                    共 ${ch.total_paragraphs} 段${origOnly ? '（原文待译）' : ` · 已定稿 ${ch.finalized_paragraphs}（${pct}%） · 已初校 ${ch.proofread_paragraphs}`}${ch.start_page > 0 ? ` · p.${ch.start_page}–${ch.end_page}` : ''}
                   </div>
                 </div>
                 <div class="flex-row">
-                  <a class="btn btn-sm" href="#/read/${encodeURIComponent(book.slug)}/${ch.id}">纯净阅读</a>
-                  <a class="btn btn-sm btn-indigo" href="#/workbench/${encodeURIComponent(book.slug)}/${ch.id}">进入审校台</a>
+                  <a class="btn btn-sm" href="#/read/${encodeURIComponent(book.slug)}/${ch.id}">${origOnly ? '阅读原文' : '纯净阅读'}</a>
+                  <a class="btn btn-sm btn-indigo" href="#/workbench/${encodeURIComponent(book.slug)}/${ch.id}">${origOnly ? '参与翻译' : '进入审校台'}</a>
                 </div>
               </div>`;
             })
@@ -289,6 +315,8 @@ export async function renderReader(root, slug, chapterId) {
     const curIdx = chapters.findIndex((c) => c.id === chapter.id);
     const prevCh = curIdx > 0 ? chapters[curIdx - 1] : null;
     const nextCh = curIdx >= 0 && curIdx < chapters.length - 1 ? chapters[curIdx + 1] : null;
+    const hasAnyTranslation = paragraphs.some((p) => String(p.current_translation || '').trim().length > 0);
+    const origOnlyView = paragraphs.length > 0 && !hasAnyTranslation;
 
     root.innerHTML = `
       <div class="reader-shell theme-${esc(theme)}">
@@ -301,10 +329,14 @@ export async function renderReader(root, slug, chapterId) {
               </select>
             </div>
             <div class="flex-row">
-              <div class="seg-toggle">
-                <button type="button" class="${mode === 'pure' ? 'active' : ''}" id="rd-mode-pure">纯译文</button>
-                <button type="button" class="${mode === 'bilingual' ? 'active' : ''}" id="rd-mode-bi">双语对照</button>
-              </div>
+              ${
+                origOnlyView
+                  ? `<span class="badge badge-仅原文" style="padding:5px 11px">原文阅读 · 待译（${esc(book.language)}）</span>`
+                  : `<div class="seg-toggle">
+                      <button type="button" class="${mode === 'pure' ? 'active' : ''}" id="rd-mode-pure">纯译文</button>
+                      <button type="button" class="${mode === 'bilingual' ? 'active' : ''}" id="rd-mode-bi">双语对照</button>
+                    </div>`
+              }
               <div class="reader-popover-wrap">
                 <button type="button" class="btn btn-sm" id="rd-style-btn">排版</button>
                 <div class="reader-popover" id="rd-style-popover" style="display:${styleMenuOpen ? 'flex' : 'none'}">
@@ -325,14 +357,14 @@ export async function renderReader(root, slug, chapterId) {
                   </div>
                 </div>
               </div>
-              <a class="btn btn-sm" href="#/workbench/${encodeURIComponent(book.slug)}/${chapter.id}">校译</a>
+              <a class="btn btn-sm" href="#/workbench/${encodeURIComponent(book.slug)}/${chapter.id}">${origOnlyView ? '参与翻译' : '校译'}</a>
             </div>
           </div>
         </div>
 
-        <article class="reader-body ${mode === 'bilingual' ? 'bilingual' : ''}" style="font-size:${fontSize}px">
+        <article class="reader-body ${!origOnlyView && mode === 'bilingual' ? 'bilingual' : ''}" style="font-size:${fontSize}px">
           <header class="reader-chapter-head">
-            <div class="text-sm text-muted" style="font-family:var(--font-sans)">${esc(book.title)} · ${esc(book.author)}</div>
+            <div class="text-sm text-muted" style="font-family:var(--font-sans)">${esc(book.title)} · ${esc(book.author)}${origOnlyView ? ` · ${esc(book.language)}原著` : ''}</div>
             <h1>${esc(chapter.title)}</h1>
           </header>
 
@@ -340,7 +372,8 @@ export async function renderReader(root, slug, chapterId) {
             paragraphs.length
               ? paragraphs
                   .map((p) => {
-                    const highlighted = highlightGlossaryTerms(p.current_translation, glossary);
+                    const hasTrans = String(p.current_translation || '').trim().length > 0;
+                    const highlighted = hasTrans ? highlightGlossaryTerms(p.current_translation, glossary) : '';
                     const noteRefs = (p.annotations || [])
                       .map(
                         (a, idx) =>
@@ -349,21 +382,29 @@ export async function renderReader(root, slug, chapterId) {
                       .join('');
                     const hoverTools = `
                 <div class="reader-para-hover-actions">
-                  <a class="reader-micro-btn" href="#/workbench/${encodeURIComponent(book.slug)}/${chapter.id}?para=${p.id}">校译</a>
-                  <button type="button" class="reader-micro-btn" data-errata-para="${p.id}">勘误</button>
+                  <a class="reader-micro-btn" href="#/workbench/${encodeURIComponent(book.slug)}/${chapter.id}?para=${p.id}">${hasTrans ? '校译' : '翻译此段'}</a>
+                  ${hasTrans ? `<button type="button" class="reader-micro-btn" data-errata-para="${p.id}">勘误</button>` : ''}
                 </div>`;
+
+                    if (origOnlyView) {
+                      return `
+                <div class="reader-para reader-orig-only" id="rd-p-${p.id}">
+                  <div class="reader-orig-text">${esc(p.original_text)}</div>
+                  ${hoverTools}
+                </div>`;
+                    }
 
                     if (mode === 'bilingual') {
                       return `
                   <div class="reader-pair" id="rd-p-${p.id}">
                     <div class="reader-orig">${esc(p.original_text)}</div>
-                    <div class="reader-trans">${highlighted}${noteRefs}</div>
+                    <div class="reader-trans">${hasTrans ? `${highlighted}${noteRefs}` : `<span class="wb-untranslated-hint">（暂未翻译）</span>`}</div>
                     ${hoverTools}
                   </div>`;
                     }
                     return `
                 <div class="reader-para" id="rd-p-${p.id}">
-                  <div class="reader-trans">${highlighted}${noteRefs}</div>
+                  <div class="reader-trans">${hasTrans ? `${highlighted}${noteRefs}` : `<span class="reader-orig-text">${esc(p.original_text)}</span>`}</div>
                   ${hoverTools}
                 </div>`;
                   })
@@ -411,16 +452,22 @@ export async function renderReader(root, slug, chapterId) {
     document.getElementById('rd-chapter').onchange = (e) => {
       location.hash = `#/read/${encodeURIComponent(book.slug)}/${e.target.value}`;
     };
-    document.getElementById('rd-mode-pure').onclick = () => {
-      mode = 'pure';
-      localStorage.setItem('reader_mode', mode);
-      loadAndDraw();
-    };
-    document.getElementById('rd-mode-bi').onclick = () => {
-      mode = 'bilingual';
-      localStorage.setItem('reader_mode', mode);
-      loadAndDraw();
-    };
+    const pureBtn = document.getElementById('rd-mode-pure');
+    if (pureBtn) {
+      pureBtn.onclick = () => {
+        mode = 'pure';
+        localStorage.setItem('reader_mode', mode);
+        loadAndDraw();
+      };
+    }
+    const biBtn = document.getElementById('rd-mode-bi');
+    if (biBtn) {
+      biBtn.onclick = () => {
+        mode = 'bilingual';
+        localStorage.setItem('reader_mode', mode);
+        loadAndDraw();
+      };
+    }
 
     const styleBtn = document.getElementById('rd-style-btn');
     const stylePop = document.getElementById('rd-style-popover');

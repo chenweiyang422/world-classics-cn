@@ -1986,3 +1986,33 @@ button, input, select, textarea {
   .hero { padding: 20px; }
   .hero h1 { font-size: 22px; }
 }
+
+/* Original-only books & untranslated reading styles */
+.badge-仅原文 {
+  background: rgba(91, 98, 112, 0.14);
+  color: #4A5160;
+  border: 1px solid rgba(91, 98, 112, 0.22);
+}
+
+.book-card-cover .badge-仅原文 {
+  background: rgba(255, 255, 255, 0.16);
+  color: rgba(255, 255, 255, 0.92);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.reader-orig-only {
+  margin-bottom: 22px;
+}
+
+.reader-orig-text {
+  line-height: 1.92;
+  letter-spacing: 0.008em;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.wb-untranslated-hint {
+  color: var(--ink-muted);
+  font-style: italic;
+  font-size: 0.92em;
+}

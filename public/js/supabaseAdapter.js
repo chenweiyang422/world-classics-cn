@@ -6,6 +6,32 @@
 
 const SESSION_KEY = 'worldclassics_supabase_session_v1';
 
+let manifestPromise = null;
+const shardCache = new Map();
+const staticParaLookup = new Map();
+
+async function loadCorpusManifest() {
+  if (!manifestPromise) {
+    manifestPromise = fetch('./corpus/manifest.json')
+      .then((r) => (r.ok ? r.json() : { books: [] }))
+      .catch(() => ({ books: [] }));
+  }
+  const data = await manifestPromise;
+  const map = new Map();
+  for (const b of data?.books || []) map.set(b.slug, b);
+  return map;
+}
+
+async function loadBookShard(slug) {
+  if (!slug) return null;
+  if (shardCache.has(slug)) return shardCache.get(slug);
+  const p = fetch(`./corpus/${encodeURIComponent(slug)}.json`)
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+  shardCache.set(slug, p);
+  return p;
+}
+
 export function isCloudMode() {
   const env = window.__APP_ENV__ || {};
   return Boolean(env.SUPABASE_URL && env.SUPABASE_ANON_KEY);
@@ -395,36 +421,59 @@ export async function cloudApi(pathWithQuery, options = {}) {
 
   // --- Books Library ---
   if (method === 'GET' && pathname === '/api/books') {
-    const [allBooks, allGlossary] = await Promise.all([
+    const [allBooks, allGlossary, manifestMap] = await Promise.all([
       sbFetch('/rest/v1/books?select=*&order=id.asc'),
       sbFetch('/rest/v1/glossary?select=book_id'),
+      loadCorpusManifest(),
     ]);
     const glCountByBook = {};
     for (const g of allGlossary || []) {
       glCountByBook[g.book_id] = (glCountByBook[g.book_id] || 0) + 1;
     }
+    const enriched = (allBooks || []).map((b) => {
+      const m = manifestMap.get(b.slug);
+      const hasTranslation = Boolean(b.pdf_filename) || Boolean(m?.has_translation);
+      return {
+        ...b,
+        has_translation: hasTranslation,
+        glossary_count: glCountByBook[b.id] || m?.glossary_count || 0,
+        chapter_count: m?.chapter_count || 0,
+        paragraph_count: m?.paragraph_count || 0,
+      };
+    });
+
+    // Sort translated books first (已定稿 -> 校对中 -> translated 筹备中 -> original-only 筹备中), then id asc
+    const rank = (b) => {
+      if (b.status === '已定稿') return 0;
+      if (b.status === '校对中') return 1;
+      if (b.has_translation) return 2;
+      return 3;
+    };
+    enriched.sort((a, b) => rank(a) - rank(b) || a.id - b.id);
+
     const q = (qp.get('q') || '').trim().toLowerCase();
     const era = qp.get('era') || '';
     const category = qp.get('category') || '';
     const language = qp.get('language') || '';
     const status = qp.get('status') || '';
 
-    const filtered = (allBooks || []).filter((b) => {
+    const filtered = enriched.filter((b) => {
       if (era && b.era !== era) return false;
       if (category && b.category !== category) return false;
       if (language && b.language !== language) return false;
-      if (status && b.status !== status) return false;
-      if (q && !`${b.title} ${b.original_title} ${b.author} ${b.summary}`.toLowerCase().includes(q)) return false;
+      if (status === '仅原文' && b.has_translation) return false;
+      if (status && status !== '仅原文' && b.status !== status) return false;
+      if (q && !`${b.title} ${b.original_title} ${b.author} ${b.author_original} ${b.summary}`.toLowerCase().includes(q)) return false;
       return true;
     });
 
     const facets = {
-      eras: [...new Set((allBooks || []).map((b) => b.era))],
-      categories: [...new Set((allBooks || []).map((b) => b.category))],
-      languages: [...new Set((allBooks || []).map((b) => b.language))],
-      statuses: ['筹备中', '校对中', '已定稿'],
+      eras: [...new Set(enriched.map((b) => b.era))],
+      categories: [...new Set(enriched.map((b) => b.category))],
+      languages: [...new Set(enriched.map((b) => b.language))],
+      statuses: ['已定稿', '校对中', '筹备中', '仅原文'],
     };
-    return { books: filtered.map((b) => ({ ...b, glossary_count: glCountByBook[b.id] || 0 })), facets };
+    return { books: filtered, facets };
   }
 
   // --- Book Detail ---
@@ -435,13 +484,17 @@ export async function cloudApi(pathWithQuery, options = {}) {
     const book = books?.[0];
     if (!book) throw new Error('未找到该书目');
 
-    const [chapters, paras, glossary, openTasks, profiles] = await Promise.all([
+    const [chapters, paras, glossary, openTasks, profiles, shard] = await Promise.all([
       sbFetch(`/rest/v1/chapters?book_id=eq.${book.id}&select=*&order=chapter_index.asc`),
       sbFetch(`/rest/v1/paragraphs?book_id=eq.${book.id}&select=id,chapter_id,status`),
       sbFetch(`/rest/v1/glossary?book_id=eq.${book.id}&select=id,is_locked`),
       sbFetch(`/rest/v1/difficulty_requests?book_id=eq.${book.id}&status=neq.completed&select=*&order=created_at.desc&limit=10`),
       sbFetch(`/rest/v1/profiles?reputation_score=gt.0&select=id,username,display_name,role,avatar_color,reputation_score,accepted_revisions&order=reputation_score.desc&limit=8`),
+      loadBookShard(slug),
     ]);
+
+    const hasTranslation = Boolean(book.pdf_filename) || Boolean(shard?.has_translation);
+    const shardChByIdx = new Map((shard?.chapters || []).map((c) => [c.chapter_index, c]));
 
     const statusCounts = {};
     const chStats = {};
@@ -454,18 +507,51 @@ export async function cloudApi(pathWithQuery, options = {}) {
       if (p.status === '争议中') chStats[p.chapter_id].disp++;
     }
 
-    return {
-      book,
-      chapters: (chapters || []).map((c) => ({
+    let mappedChapters = (chapters || []).map((c) => {
+      const dbTotal = chStats[c.id]?.total || 0;
+      const sc = shardChByIdx.get(c.chapter_index);
+      const shardTotal = sc?.paragraphs?.length || 0;
+      const total = dbTotal > 0 ? dbTotal : shardTotal;
+      if (dbTotal === 0 && shardTotal > 0) {
+        const fallbackSt = hasTranslation && book.status === '已定稿' ? '已定稿' : '待初校';
+        statusCounts[fallbackSt] = (statusCounts[fallbackSt] || 0) + shardTotal;
+      }
+      return {
         ...c,
-        total_paragraphs: chStats[c.id]?.total || 0,
-        finalized_paragraphs: chStats[c.id]?.final || 0,
+        total_paragraphs: total,
+        finalized_paragraphs: dbTotal > 0 ? chStats[c.id]?.final || 0 : hasTranslation && book.status === '已定稿' ? shardTotal : 0,
         proofread_paragraphs: chStats[c.id]?.proof || 0,
         disputed_paragraphs: chStats[c.id]?.disp || 0,
-      })),
+      };
+    });
+
+    if (!mappedChapters.length && shard?.chapters?.length) {
+      mappedChapters = shard.chapters.map((sc) => {
+        const total = sc.paragraphs?.length || 0;
+        const fallbackSt = hasTranslation && book.status === '已定稿' ? '已定稿' : '待初校';
+        statusCounts[fallbackSt] = (statusCounts[fallbackSt] || 0) + total;
+        return {
+          id: -(book.id * 10000 + sc.chapter_index),
+          book_id: book.id,
+          chapter_index: sc.chapter_index,
+          title: sc.title,
+          start_page: sc.start_page || 0,
+          end_page: sc.end_page || 0,
+          status: fallbackSt,
+          total_paragraphs: total,
+          finalized_paragraphs: hasTranslation && book.status === '已定稿' ? total : 0,
+          proofread_paragraphs: 0,
+          disputed_paragraphs: 0,
+        };
+      });
+    }
+
+    return {
+      book: { ...book, has_translation: hasTranslation },
+      chapters: mappedChapters,
       statusBreakdown: Object.entries(statusCounts).map(([status, count]) => ({ status, count })),
       contributors: profiles || [],
-      glossaryCount: (glossary || []).length,
+      glossaryCount: Math.max((glossary || []).length, (shard?.glossary || []).length),
       lockedGlossaryCount: (glossary || []).filter((g) => g.is_locked).length,
       openTasks: openTasks || [],
       errataCount: 0,
@@ -473,63 +559,201 @@ export async function cloudApi(pathWithQuery, options = {}) {
   }
 
   // --- Chapter Paragraphs ---
-  const chMatch = pathname.match(/^\/api\/chapters\/(\d+)\/paragraphs$/);
+  const chMatch = pathname.match(/^\/api\/chapters\/(-?\d+)\/paragraphs$/);
   if (method === 'GET' && chMatch) {
     const chId = Number(chMatch[1]);
-    const chs = await sbFetch(`/rest/v1/chapters?id=eq.${chId}&select=*`);
-    const chapter = chs?.[0];
-    if (!chapter) throw new Error('未找到该章节');
+    let chapter = null;
+    let book = null;
+    let chapters = [];
+    let glossary = [];
 
-    const [books, chapters, glossary] = await Promise.all([
-      sbFetch(`/rest/v1/books?id=eq.${chapter.book_id}&select=*`),
-      sbFetch(`/rest/v1/chapters?book_id=eq.${chapter.book_id}&select=id,chapter_index,title,status&order=chapter_index.asc`),
-      sbFetch(`/rest/v1/glossary?book_id=eq.${chapter.book_id}&select=id,original_term,standard_translation,rationale,category,is_locked,status`),
-    ]);
-    const book = books?.[0];
+    if (chId < 0) {
+      const absId = -chId;
+      const bookId = Math.floor(absId / 10000);
+      const chIdx = absId % 10000;
+      const [books, dbChapters, dbGlossary] = await Promise.all([
+        sbFetch(`/rest/v1/books?id=eq.${bookId}&select=*`),
+        sbFetch(`/rest/v1/chapters?book_id=eq.${bookId}&select=id,chapter_index,title,status&order=chapter_index.asc`),
+        sbFetch(`/rest/v1/glossary?book_id=eq.${bookId}&select=id,original_term,standard_translation,rationale,category,is_locked,status`),
+      ]);
+      book = books?.[0];
+      if (!book) throw new Error('未找到该书目');
+      glossary = dbGlossary || [];
+      const shard = await loadBookShard(book.slug);
+      const shardChs = shard?.chapters || [];
+      const matched = shardChs.find((c) => c.chapter_index === chIdx);
+      if (!matched) throw new Error('未找到该章节');
+      chapters = (dbChapters || []).length
+        ? dbChapters
+        : shardChs.map((sc) => ({
+            id: -(book.id * 10000 + sc.chapter_index),
+            chapter_index: sc.chapter_index,
+            title: sc.title,
+            status: '待初校',
+          }));
+      chapter = {
+        id: chId,
+        book_id: book.id,
+        chapter_index: matched.chapter_index,
+        title: matched.title,
+        start_page: matched.start_page || 0,
+        end_page: matched.end_page || 0,
+        status: '待初校',
+      };
+    } else {
+      const chs = await sbFetch(`/rest/v1/chapters?id=eq.${chId}&select=*`);
+      chapter = chs?.[0];
+      if (!chapter) throw new Error('未找到该章节');
+
+      const [books, dbChapters, dbGlossary] = await Promise.all([
+        sbFetch(`/rest/v1/books?id=eq.${chapter.book_id}&select=*`),
+        sbFetch(`/rest/v1/chapters?book_id=eq.${chapter.book_id}&select=id,chapter_index,title,status&order=chapter_index.asc`),
+        sbFetch(`/rest/v1/glossary?book_id=eq.${chapter.book_id}&select=id,original_term,standard_translation,rationale,category,is_locked,status`),
+      ]);
+      book = books?.[0];
+      chapters = dbChapters || [];
+      glossary = dbGlossary || [];
+    }
 
     const limit = Math.min(200, Number(qp.get('limit') || 60));
     const offset = Number(qp.get('offset') || 0);
     const statusFilter = qp.get('status') || '';
     const q = (qp.get('q') || '').trim();
 
-    let query = `/rest/v1/paragraphs?chapter_id=eq.${chId}&select=*&order=para_index.asc&limit=${limit}&offset=${offset}`;
-    if (statusFilter) query += `&status=eq.${encodeURIComponent(statusFilter)}`;
-    if (q) query += `&or=(current_translation.ilike.*${encodeURIComponent(q)}*,original_text.ilike.*${encodeURIComponent(q)}*)`;
-
-    const paras = (await sbFetch(query)) || [];
-    const pIds = paras.map((p) => p.id);
-    const annotsByPara = {};
-    if (pIds.length) {
+    let paras = [];
+    if (chId > 0) {
+      let query = `/rest/v1/paragraphs?chapter_id=eq.${chId}&select=*&order=para_index.asc&limit=${limit}&offset=${offset}`;
+      if (statusFilter) query += `&status=eq.${encodeURIComponent(statusFilter)}`;
+      if (q) query += `&or=(current_translation.ilike.*${encodeURIComponent(q)}*,original_text.ilike.*${encodeURIComponent(q)}*)`;
+      paras = (await sbFetch(query)) || [];
+    }
+    if (paras.length > 0) {
+      const pIds = paras.map((p) => p.id);
+      const annotsByPara = {};
       const annots = await sbFetch(`/rest/v1/annotations?paragraph_id=in.(${pIds.join(',')})&status=eq.published&select=*&order=id.asc`);
       for (const a of annots || []) {
         (annotsByPara[a.paragraph_id] = annotsByPara[a.paragraph_id] || []).push({ ...a, author_name: a.author_name_snapshot });
       }
+      return {
+        book: { ...book, has_translation: Boolean(book?.pdf_filename) },
+        chapter,
+        chapters: chapters || [],
+        total: paras.length < limit && offset === 0 ? paras.length : offset + paras.length + (paras.length === limit ? 1 : 0),
+        limit,
+        offset,
+        paragraphs: paras.map((p) => ({
+          ...p,
+          annotations: annotsByPara[p.id] || [],
+          pending_proposals: 0,
+          risk_proposals: 0,
+          comment_count: 0,
+          annotation_count: (annotsByPara[p.id] || []).length,
+          open_errata: 0,
+        })),
+        glossary: glossary || [],
+      };
     }
 
-    return {
-      book,
-      chapter,
-      chapters: chapters || [],
-      total: paras.length < limit && offset === 0 ? paras.length : offset + paras.length + (paras.length === limit ? 1 : 0),
-      limit,
-      offset,
-      paragraphs: paras.map((p) => ({
-        ...p,
-        annotations: annotsByPara[p.id] || [],
+    // Fallback to static sharded corpus when this chapter is not yet synced into Postgres paragraphs
+    const shard = await loadBookShard(book?.slug);
+    const shardCh = shard?.chapters?.find((c) => c.chapter_index === chapter.chapter_index);
+    const hasTranslation = Boolean(book?.pdf_filename) || Boolean(shard?.has_translation);
+    let shardParas = (shardCh?.paragraphs || []).map((p) => {
+      const tr = hasTranslation ? (p.current_translation ?? p.ai_draft ?? '') : '';
+      const ai = hasTranslation ? (p.ai_draft ?? '') : '';
+      const st = hasTranslation && book?.status === '已定稿' ? '已定稿' : '待初校';
+      const pid = -(Math.abs(chId) * 100000 + p.para_index);
+      const annots = (p.footnotes || []).map((fn, idx) => ({
+        id: pid * 100 - idx,
+        note_type: String(fn.text || '').includes('【原注】') ? 'original_note' : 'translator_note',
+        term_phrase: `注 [${fn.num}]`,
+        content: String(fn.text || '').replace(/^【[译原]注】\s*/, ''),
+        author_name: '编辑部',
+      }));
+      const obj = {
+        id: pid,
+        _static: true,
+        book_id: book.id,
+        chapter_id: chId,
+        book_slug: book.slug,
+        book_title: book.title,
+        language: book.language,
+        chapter_title: chapter.title,
+        chapter_index: chapter.chapter_index,
+        para_index: p.para_index,
+        anchor: p.anchor || null,
+        original_text: p.original_text || '',
+        ai_draft: ai,
+        current_translation: tr,
+        status: st,
+        current_version: 1,
+        annotations: annots,
         pending_proposals: 0,
         risk_proposals: 0,
         comment_count: 0,
-        annotation_count: (annotsByPara[p.id] || []).length,
+        annotation_count: annots.length,
         open_errata: 0,
-      })),
-      glossary: glossary || [],
+      };
+      staticParaLookup.set(pid, obj);
+      return obj;
+    });
+
+    if (statusFilter) shardParas = shardParas.filter((p) => p.status === statusFilter);
+    if (q) {
+      const ql = q.toLowerCase();
+      shardParas = shardParas.filter(
+        (p) => p.original_text.toLowerCase().includes(ql) || p.current_translation.toLowerCase().includes(ql)
+      );
+    }
+
+    const total = shardParas.length;
+    const sliced = shardParas.slice(offset, offset + limit);
+    const mergedGlossary = (glossary || []).length
+      ? glossary
+      : (shard?.glossary || []).map((g, idx) => ({ id: -(idx + 1), ...g }));
+
+    return {
+      book: { ...book, has_translation: hasTranslation },
+      chapter,
+      chapters: chapters || [],
+      total,
+      limit,
+      offset,
+      paragraphs: sliced,
+      glossary: mergedGlossary,
+      fromStaticShard: true,
     };
   }
 
   // --- Paragraph Detail ---
-  const pDetailMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/detail$/);
+  const pDetailMatch = pathname.match(/^\/api\/paragraphs\/(-?\d+)\/detail$/);
   if (method === 'GET' && pDetailMatch) {
     const pid = Number(pDetailMatch[1]);
+    if (pid < 0 && staticParaLookup.has(pid)) {
+      const para = staticParaLookup.get(pid);
+      return {
+        paragraph: para,
+        diffVsAi: computeDiff(para.ai_draft, para.current_translation),
+        versions: para.current_translation
+          ? [
+              {
+                version_num: 1,
+                translation_text: para.current_translation,
+                author_name: '书库底稿',
+                reason_category: '初始入库',
+                reason_note: '静态原著书库只读预览',
+                created_at: '',
+                diff_from_prev: null,
+              },
+            ]
+          : [],
+        proposals: [],
+        comments: [],
+        annotations: para.annotations || [],
+        errata: [],
+        glossaryWarnings: [],
+      };
+    }
     const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=*`);
     const para = ps?.[0];
     if (!para) throw new Error('未找到该段落（未登录访客仅可浏览已定稿段落）');
@@ -1040,18 +1264,24 @@ export async function importCorpusToCloud(corpus, onProgress = () => {}) {
       if (!chId) continue;
 
       const paras = ch.paragraphs || [];
+      const hasTranslation = b.has_translation !== false && Boolean(b.pdf || b.pdf_filename || paras.some((x) => (x.current_translation || x.ai_draft || '').trim()));
       const BATCH = 120;
       for (let i = 0; i < paras.length; i += BATCH) {
         const slice = paras.slice(i, i + BATCH).map((p) => {
-          const tr = p.current_translation || p.ai_draft || '';
-          const st = b.slug === 'poetics' ? '已定稿' : p.status || (p.para_index <= 3 ? '已定稿' : '待初校');
+          const tr = hasTranslation ? (p.current_translation || p.ai_draft || '') : '';
+          const ai = hasTranslation ? (p.ai_draft || tr) : '';
+          const st = !hasTranslation
+            ? '待初校'
+            : b.slug === 'poetics' || b.status === '已定稿'
+              ? '已定稿'
+              : p.status || (ch.chapter_index === 1 && p.para_index <= 3 ? '已定稿' : '待初校');
           return {
             book_id: bookId,
             chapter_id: chId,
             para_index: p.para_index,
             anchor: p.anchor || '',
             original_text: p.original_text || '',
-            ai_draft: p.ai_draft || tr,
+            ai_draft: ai,
             current_translation: tr,
             status: st,
             current_version: st === '已定稿' ? 2 : 1,
@@ -1101,4 +1331,121 @@ export async function importCorpusToCloud(corpus, onProgress = () => {}) {
   }
 
   return { ok: true, importedParas, importedGlossary, totalBooks };
+}
+
+/**
+ * Admin-only: hydrate a single chapter from its static shard into Supabase public.paragraphs
+ * so Workbench collaborative editing immediately activates.
+ */
+export async function syncChapterShardToCloud(bookId, chapterId, slug, chapterIndex) {
+  const me = await getCurrentProfile();
+  if (!me || me.role !== 'admin') {
+    throw new Error('仅平台管理员可将静态章节激活写入云端数据库。');
+  }
+  const shard = await loadBookShard(slug);
+  const shardCh = shard?.chapters?.find((c) => c.chapter_index === chapterIndex);
+  if (!shardCh?.paragraphs?.length) throw new Error('未在内置书库中找到该章节内容。');
+
+  let realChapterId = chapterId;
+  if (!realChapterId || realChapterId < 0) {
+    const insCh = await sbFetch('/rest/v1/chapters?on_conflict=book_id,chapter_index', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=representation',
+      body: {
+        book_id: bookId,
+        chapter_index: chapterIndex,
+        title: shardCh.title || `第 ${chapterIndex} 章`,
+        start_page: shardCh.start_page || 0,
+        end_page: shardCh.end_page || 0,
+        status: shard?.has_translation && slug === 'poetics' ? '已定稿' : '待初校',
+      },
+    });
+    realChapterId = insCh?.[0]?.id;
+    if (!realChapterId) throw new Error('创建云端章节失败。');
+  }
+
+  const hasTranslation = Boolean(shard?.has_translation);
+  const BATCH = 120;
+  let count = 0;
+  for (let i = 0; i < shardCh.paragraphs.length; i += BATCH) {
+    const slice = shardCh.paragraphs.slice(i, i + BATCH).map((p) => {
+      const tr = hasTranslation ? (p.current_translation || p.ai_draft || '') : '';
+      const ai = hasTranslation ? (p.ai_draft || tr) : '';
+      const st = !hasTranslation ? '待初校' : slug === 'poetics' ? '已定稿' : '待初校';
+      return {
+        book_id: bookId,
+        chapter_id: realChapterId,
+        para_index: p.para_index,
+        anchor: p.anchor || '',
+        original_text: p.original_text || '',
+        ai_draft: ai,
+        current_translation: tr,
+        status: st,
+        current_version: 1,
+      };
+    });
+    await sbFetch('/rest/v1/paragraphs?on_conflict=chapter_id,para_index', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      body: slice,
+    });
+    count += slice.length;
+  }
+  return { ok: true, count, chapterId: realChapterId };
+}
+
+/**
+ * Admin-only: sync built-in deployed ./corpus/ shards directly to Supabase without selecting a local file.
+ */
+export async function syncBuiltInCorpusToCloud({ onlyTranslated = false, slugs = null, onProgress = () => {} } = {}) {
+  const me = await getCurrentProfile();
+  if (!me || me.role !== 'admin') {
+    throw new Error('仅平台管理员可执行云端同步操作。');
+  }
+  const manifestMap = await loadCorpusManifest();
+  let targets = [...manifestMap.values()];
+  if (onlyTranslated) targets = targets.filter((b) => b.has_translation);
+  if (Array.isArray(slugs) && slugs.length) {
+    const set = new Set(slugs);
+    targets = targets.filter((b) => set.has(b.slug));
+  }
+  if (!targets.length) throw new Error('未找到可同步的内置书库分片。');
+
+  let importedParas = 0;
+  let importedGlossary = 0;
+  for (let i = 0; i < targets.length; i++) {
+    const meta = targets[i];
+    onProgress({
+      stage: 'book',
+      bookIndex: i + 1,
+      totalBooks: targets.length,
+      bookTitle: meta.title,
+      importedParas,
+      importedGlossary,
+    });
+    const shard = await loadBookShard(meta.slug);
+    if (!shard) continue;
+    const res = await importCorpusToCloud(
+      {
+        books: [
+          {
+            ...meta,
+            chapters: shard.chapters || [],
+            glossary: shard.glossary || [],
+          },
+        ],
+      },
+      (p) =>
+        onProgress({
+          ...p,
+          bookIndex: i + 1,
+          totalBooks: targets.length,
+          importedParas: importedParas + p.importedParas,
+          importedGlossary: importedGlossary + p.importedGlossary,
+        })
+    );
+    importedParas += res.importedParas;
+    importedGlossary += res.importedGlossary;
+  }
+  return { ok: true, totalBooks: targets.length, importedParas, importedGlossary };
 }
