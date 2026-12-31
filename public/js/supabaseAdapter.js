@@ -297,7 +297,14 @@ export async function cloudApi(pathWithQuery, options = {}) {
 
   // --- Books Library ---
   if (method === 'GET' && pathname === '/api/books') {
-    const allBooks = await sbFetch('/rest/v1/books?select=*&order=id.asc');
+    const [allBooks, allGlossary] = await Promise.all([
+      sbFetch('/rest/v1/books?select=*&order=id.asc'),
+      sbFetch('/rest/v1/glossary?select=book_id'),
+    ]);
+    const glCountByBook = {};
+    for (const g of allGlossary || []) {
+      glCountByBook[g.book_id] = (glCountByBook[g.book_id] || 0) + 1;
+    }
     const q = (qp.get('q') || '').trim().toLowerCase();
     const era = qp.get('era') || '';
     const category = qp.get('category') || '';
@@ -319,7 +326,7 @@ export async function cloudApi(pathWithQuery, options = {}) {
       languages: [...new Set((allBooks || []).map((b) => b.language))],
       statuses: ['筹备中', '校对中', '已定稿'],
     };
-    return { books: filtered.map((b) => ({ ...b, glossary_count: 0 })), facets };
+    return { books: filtered.map((b) => ({ ...b, glossary_count: glCountByBook[b.id] || 0 })), facets };
   }
 
   // --- Book Detail ---
