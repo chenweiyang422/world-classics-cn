@@ -649,3 +649,21 @@ BEGIN
   RETURN jsonb_build_object('ok', TRUE, 'new_version', v_next_ver, 'translation_text', v_target_text);
 END;
 $$;
+
+-- ============================================================
+-- 5. Data API 显式权限与函数调用收口（遵循 Supabase 安全最佳实践）
+-- ============================================================
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT ON public.profiles, public.books, public.chapters, public.paragraphs,
+  public.revisions, public.glossary, public.annotations, public.paragraph_comments,
+  public.difficulty_requests, public.errata_tickets TO anon, authenticated;
+GRANT INSERT, UPDATE ON public.profiles, public.books, public.chapters, public.paragraphs,
+  public.revisions, public.glossary, public.annotations, public.paragraph_comments,
+  public.difficulty_requests, public.errata_tickets TO authenticated;
+GRANT SELECT ON public.audit_logs TO authenticated;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+
+REVOKE EXECUTE ON FUNCTION public.review_revision(BIGINT, TEXT, public.paragraph_status, TEXT) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.rollback_paragraph(BIGINT, INTEGER, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.review_revision(BIGINT, TEXT, public.paragraph_status, TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.rollback_paragraph(BIGINT, INTEGER, TEXT) TO authenticated;
