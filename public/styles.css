@@ -1248,6 +1248,282 @@ button, input, select, textarea {
   gap: 16px;
 }
 
+/* Glossary Table Layout */
+.glossary-cat-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 14px;
+}
+
+.gl-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.gl-cat-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-warm);
+  color: var(--ink);
+}
+
+.gl-cat-chip.active {
+  background: var(--accent-soft);
+  border-color: rgba(160, 52, 37, 0.35);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.gl-cat-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.glossary-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.glossary-table-wrap {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.glossary-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.glossary-table thead th {
+  text-align: left;
+  padding: 11px 14px;
+  background: var(--surface-warm);
+  border-bottom: 1.5px solid var(--border-strong);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.glossary-table thead th.gl-col-idx {
+  text-align: center;
+}
+
+.glossary-table thead th.gl-col-actions {
+  text-align: right;
+}
+
+.gl-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.gl-sort-btn:hover {
+  color: var(--ink);
+}
+
+.gl-sort-icon {
+  font-size: 10.5px;
+  opacity: 0.5;
+}
+
+.gl-sort-btn.sorted .gl-sort-icon {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.glossary-table tbody tr {
+  border-bottom: 1px solid #EFEAE0;
+  transition: background 0.12s;
+}
+
+.glossary-table tbody tr:last-child {
+  border-bottom: none;
+}
+
+.glossary-table tbody tr:nth-child(even) {
+  background: rgba(250, 247, 242, 0.45);
+}
+
+.glossary-table tbody tr:hover {
+  background: #FBF5EC;
+}
+
+.glossary-table tbody td {
+  padding: 12px 14px;
+  vertical-align: top;
+}
+
+.gl-col-idx {
+  width: 48px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  padding-top: 14px !important;
+}
+
+.gl-col-orig {
+  width: 19%;
+  min-width: 150px;
+}
+
+.gl-orig-term {
+  font-family: var(--font-serif);
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.gl-pos-tag {
+  display: inline-block;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
+.gl-col-trans {
+  width: 17%;
+  min-width: 136px;
+}
+
+.gl-std-trans {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent);
+  line-height: 1.45;
+}
+
+.gl-alt-cands {
+  margin-top: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.gl-alt-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-warm);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.gl-alt-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.gl-col-meta {
+  width: 118px;
+  white-space: nowrap;
+}
+
+.gl-meta-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.gl-lock-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.gl-lock-state.locked {
+  color: var(--sage);
+}
+
+.gl-lock-state.pending {
+  color: var(--ochre);
+}
+
+.gl-col-rationale {
+  min-width: 260px;
+  color: var(--ink-secondary);
+  line-height: 1.72;
+}
+
+.gl-col-actions {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.gl-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.gl-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--surface-warm);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.gl-cand-inline-form {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
 .task-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
@@ -1701,6 +1977,10 @@ button, input, select, textarea {
   .wb-col-orig { border-right: none; border-bottom: 1px dashed var(--border); padding: 10px 14px; }
   .wb-col-trans { padding: 12px 14px; }
   .glossary-grid, .task-grid { grid-template-columns: 1fr; }
+  .glossary-table .gl-col-idx { display: none; }
+  .glossary-table thead th,
+  .glossary-table tbody td { padding: 10px 10px; }
+  .gl-col-rationale { min-width: 200px; }
   .books-grid { grid-template-columns: repeat(2, 1fr); gap: 12px; }
   .book-card { aspect-ratio: auto; min-height: 210px; }
   .hero { padding: 20px; }

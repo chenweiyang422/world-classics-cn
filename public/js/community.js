@@ -27,262 +27,496 @@ export async function renderGlossary(root, slugParam) {
   let categoryFilter = '';
   let lockedFilter = '';
   let searchQ = '';
+  let sortKey = 'default';
+  let sortDir = 'asc';
 
-  async function draw() {
-    const qs = new URLSearchParams();
-    if (categoryFilter) qs.set('category', categoryFilter);
-    if (lockedFilter) qs.set('locked', lockedFilter);
-    if (searchQ) qs.set('q', searchQ);
+  let currentBook = null;
+  let allCategories = [];
+  let allTerms = [];
+  let activeDetailTermId = null;
 
-    const data = await api(`/api/books/${encodeURIComponent(currentSlug)}/glossary?${qs.toString()}`);
-    const { book, categories, terms } = data;
+  function getFilteredTerms() {
+    const q = searchQ.toLowerCase();
+    const list = allTerms.filter((t) => {
+      if (categoryFilter && t.category !== categoryFilter) return false;
+      if (lockedFilter === '1' && !t.is_locked) return false;
+      if (lockedFilter === '0' && t.is_locked) return false;
+      if (q) {
+        const candText = (t.candidates || []).map((c) => c.candidate_translation).join(' ');
+        const hay = `${t.original_term || ''} ${t.standard_translation || ''} ${t.rationale || ''} ${t.category || ''} ${candText}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
 
-    root.innerHTML = `
-      <div class="container">
-        <div class="flex-between mb-12">
-          <div>
-            <h1 class="font-serif" style="margin:0;font-size:24px">全书术语卡（Glossary）</h1>
-            <div class="text-sm text-muted">统一管理人名、地名、历史称谓、哲学概念与重复意象；已锁定标准术语将自动触发审校台一致性提醒。</div>
+    if (sortKey === 'default') return list;
+    const mul = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (sortKey === 'is_locked') {
+        const diff = Number(Boolean(a.is_locked)) - Number(Boolean(b.is_locked));
+        return diff !== 0 ? diff * mul : (a.id - b.id);
+      }
+      const va = String(a[sortKey] || '');
+      const vb = String(b[sortKey] || '');
+      return va.localeCompare(vb, 'zh-CN') * mul;
+    });
+  }
+
+  function sortIcon(key) {
+    if (sortKey !== key) return '<span class="gl-sort-icon">↕</span>';
+    return `<span class="gl-sort-icon">${sortDir === 'asc' ? '↑' : '↓'}</span>`;
+  }
+
+  function getExtraCandidates(t) {
+    return (t.candidates || []).filter(
+      (c) => c.candidate_translation && c.candidate_translation.trim() !== String(t.standard_translation || '').trim()
+    );
+  }
+
+  async function openOccurrenceDrawer(termId) {
+    activeDetailTermId = null;
+    openDrawer('正在检索全书出现段落索引…', `<div class="empty-state">检索中…</div>`);
+    try {
+      const res = await api(`/api/glossary/${termId}/occurrences`);
+      openDrawer(
+        `出现段落索引 · ${res.term.standard_translation}`,
+        `
+          <div class="subcard">
+            <div class="font-serif" style="font-weight:700">${esc(res.term.original_term)} → ${esc(res.term.standard_translation)}</div>
+            <div class="text-sm text-muted mt-8">全书共检出 ${res.total} 处相关段落（点击可直接跳转审校台排查一致性）</div>
           </div>
-          <div class="flex-row">
-            <a class="btn btn-sm" href="#/book/${encodeURIComponent(book.slug)}">书目详情</a>
-            ${canContribute() ? `<button class="btn btn-sm btn-primary" id="gl-new-btn">+ 新建术语卡</button>` : ''}
+          ${
+            res.occurrences.length
+              ? res.occurrences
+                  .map(
+                    (o) => `
+                <div class="subcard">
+                  <div class="flex-between mb-8">
+                    <span class="anchor-chip">${esc(o.chapter_title.slice(0, 14))} · #${o.para_index}${o.anchor ? ' ' + esc(o.anchor) : ''}</span>
+                    <span class="badge ${o.has_standard ? 'badge-已定稿' : 'badge-争议中'}">${o.has_standard ? '已用标准译名' : '疑未统一'}</span>
+                  </div>
+                  <div class="font-serif text-sm mb-8" style="color:var(--ink-secondary)">${esc(o.current_translation.slice(0, 140))}${o.current_translation.length > 140 ? '…' : ''}</div>
+                  <a class="btn btn-xs btn-indigo" href="#/workbench/${encodeURIComponent(currentBook.slug)}/${o.chapter_id}?para=${o.id}" onclick="document.getElementById('drawer-root').innerHTML=''">跳转至该段审校 →</a>
+                </div>`
+                  )
+                  .join('')
+              : `<div class="empty-state">暂未在正文中匹配到该词条。</div>`
+          }
+        `
+      );
+    } catch (err) {
+      openDrawer('出现段落索引', `<div class="alert alert-danger">${esc(err.message || '检索失败')}</div>`);
+    }
+  }
+
+  function openTermDetailDrawer(termId) {
+    const t = allTerms.find((x) => String(x.id) === String(termId));
+    if (!t) return;
+    activeDetailTermId = String(t.id);
+
+    const candidates = t.candidates || [];
+    const comments = t.comments || [];
+
+    const closeDrawer = openDrawer(
+      `术语详情 · ${t.standard_translation}`,
+      `
+        <div class="subcard">
+          <div class="flex-between mb-8">
+            <div class="flex-row">
+              <span class="badge badge-neutral">${esc(t.category)}</span>
+              <span class="badge ${t.is_locked ? 'badge-已定稿' : 'badge-术语待定'}">${t.is_locked ? '🔒 已锁定标准' : '⏳ 待定讨论'}</span>
+            </div>
+            <button class="btn btn-xs" id="gl-drawer-occ-btn">出现段落索引 ↗</button>
+          </div>
+          <div class="font-serif" style="font-size:19px;font-weight:700;line-height:1.4">${esc(t.original_term)}</div>
+          <div class="font-serif" style="font-size:16px;color:var(--accent);font-weight:700;margin-top:4px">标准译名：${esc(t.standard_translation)}</div>
+          <div class="text-sm mt-8" style="color:var(--ink-secondary);line-height:1.75">${esc(t.rationale || '暂无辨析说明')}</div>
+          <div class="flex-between mt-12" style="padding-top:10px;border-top:1px solid var(--border)">
+            <span class="text-sm text-muted">${t.locked_by_name ? '审定：' + esc(t.locked_by_name) : '全书术语表词条'}</span>
+            ${
+              isEditor()
+                ? `<button class="btn btn-xs ${t.is_locked ? '' : 'btn-sage'}" id="gl-drawer-lock-btn" data-next-lock="${t.is_locked ? 0 : 1}">
+                    ${t.is_locked ? '解锁以便复议' : '锁定为全书标准'}
+                  </button>`
+                : ''
+            }
           </div>
         </div>
 
-        <section class="filter-bar">
-          <select class="select" id="gl-book-sel" style="min-width:220px">
-            ${books.map((b) => `<option value="${esc(b.slug)}" ${b.slug === currentSlug ? 'selected' : ''}>${esc(b.title)} (${b.glossary_count})</option>`).join('')}
-          </select>
-          <input type="search" class="input" id="gl-search" value="${esc(searchQ)}" placeholder="检索原文词条、译名或辨析说明…" style="flex:1;min-width:180px" />
-          <select class="select" id="gl-cat-sel">
-            <option value="">全部分类</option>
-            ${categories.map((c) => `<option value="${esc(c)}" ${categoryFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
-          </select>
-          <select class="select" id="gl-lock-sel">
-            <option value="">全部状态</option>
-            <option value="1" ${lockedFilter === '1' ? 'selected' : ''}>已锁定标准</option>
-            <option value="0" ${lockedFilter === '0' ? 'selected' : ''}>待定 / 讨论中</option>
-          </select>
-        </section>
+        <div class="wb-clean-item">
+          <div class="flex-between mb-8">
+            <strong class="text-sm">候选译名与社区投票（${candidates.length}）</strong>
+            ${canContribute() ? `<button class="btn btn-xs" id="gl-toggle-cand-form">+ 提议候选译名</button>` : ''}
+          </div>
+          ${
+            candidates.length
+              ? candidates
+                  .map(
+                    (c) => `
+                <div class="flex-between" style="padding:7px 9px;background:var(--bg);border:1px solid var(--border);border-radius:6px;margin-bottom:6px;gap:8px">
+                  <div class="text-sm" style="min-width:0">
+                    <strong>${esc(c.candidate_translation)}</strong>
+                    ${c.candidate_translation === t.standard_translation ? `<span class="badge badge-已定稿" style="margin-left:4px;font-size:10.5px">当前标准</span>` : ''}
+                    ${c.rationale ? `<div class="text-muted" style="font-size:12px;margin-top:2px">${esc(c.rationale)}</div>` : ''}
+                  </div>
+                  <div class="flex-row" style="flex-shrink:0">
+                    <button class="btn btn-xs" data-drawer-vote="${c.id}">▲ ${c.votes}</button>
+                    ${
+                      isEditor() && c.candidate_translation !== t.standard_translation
+                        ? `<button class="btn btn-xs btn-sage" data-drawer-adopt="${esc(c.candidate_translation)}">采纳锁定</button>`
+                        : ''
+                    }
+                  </div>
+                </div>`
+                  )
+                  .join('')
+              : `<div class="text-sm text-muted">暂无额外候选译名。</div>`
+          }
+          ${
+            canContribute()
+              ? `<form id="gl-cand-form" class="gl-cand-inline-form" style="display:none">
+                  <div class="mb-8">
+                    <input class="input" style="width:100%" name="candidate_translation" required placeholder="输入候选汉语译名…" />
+                  </div>
+                  <div class="mb-8">
+                    <input class="input" style="width:100%" name="rationale" placeholder="提议理由或语境依据（选填）" />
+                  </div>
+                  <div class="flex-row">
+                    <button class="btn btn-xs btn-primary" type="submit">提交候选</button>
+                    <button class="btn btn-xs" type="button" id="gl-cancel-cand-form">取消</button>
+                  </div>
+                </form>`
+              : ''
+          }
+        </div>
 
-        <div class="text-sm text-muted mb-12">当前展示《${esc(book.title)}》共 <strong>${terms.length}</strong> 张术语卡</div>
+        <div class="wb-clean-item">
+          <div class="mb-8"><strong class="text-sm">附着讨论（${comments.length}）</strong></div>
+          ${
+            comments.length
+              ? comments
+                  .map(
+                    (cm) => `
+                <div class="subcard">
+                  <div class="flex-between mb-8">
+                    <strong>${esc(cm.author_name)}</strong>
+                    <span class="text-sm text-muted">${formatTime(cm.created_at)}</span>
+                  </div>
+                  <div class="text-sm">${esc(cm.content)}</div>
+                </div>`
+                  )
+                  .join('')
+              : `<p class="text-sm text-muted" style="margin:0 0 8px">暂无讨论，欢迎就该术语译法发表学术意见。</p>`
+          }
+          ${
+            canContribute()
+              ? `<form id="gl-com-form" class="mt-12">
+                  <textarea class="textarea mb-8" name="content" rows="3" required placeholder="输入针对该术语的辨析与讨论意见…"></textarea>
+                  <button class="btn btn-sm btn-primary" type="submit">发表评论</button>
+                </form>`
+              : `<div class="text-sm text-muted mt-8">登录后可提议候选译名、参与投票或发表学术讨论。</div>`
+          }
+        </div>
+      `
+    );
 
+    // Clear activeDetailTermId when drawer is manually closed
+    const bg = document.getElementById('drawer-close-bg');
+    const closeBtn = document.getElementById('drawer-close-btn');
+    const wrappedClose = () => {
+      activeDetailTermId = null;
+      closeDrawer();
+    };
+    if (bg) bg.onclick = wrappedClose;
+    if (closeBtn) closeBtn.onclick = wrappedClose;
+
+    const occBtn = document.getElementById('gl-drawer-occ-btn');
+    if (occBtn) occBtn.onclick = () => openOccurrenceDrawer(t.id);
+
+    const lockBtn = document.getElementById('gl-drawer-lock-btn');
+    if (lockBtn) {
+      lockBtn.onclick = async () => {
+        const nextLock = lockBtn.dataset.nextLock === '1';
+        try {
+          await api(`/api/glossary/${t.id}/lock`, { method: 'POST', body: { is_locked: nextLock } });
+          toast(nextLock ? '已锁定为全书标准术语' : '已解锁术语，允许社区继续讨论', 'success');
+          await refreshTerms();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+
+    const toggleCandBtn = document.getElementById('gl-toggle-cand-form');
+    const candForm = document.getElementById('gl-cand-form');
+    const cancelCandBtn = document.getElementById('gl-cancel-cand-form');
+    if (toggleCandBtn && candForm) {
+      toggleCandBtn.onclick = () => {
+        candForm.style.display = candForm.style.display === 'none' ? 'block' : 'none';
+        if (candForm.style.display === 'block') candForm.querySelector('input[name="candidate_translation"]')?.focus();
+      };
+    }
+    if (cancelCandBtn && candForm) {
+      cancelCandBtn.onclick = () => { candForm.style.display = 'none'; };
+    }
+    if (candForm) {
+      candForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(ev.target);
+        const cand = String(fd.get('candidate_translation') || '').trim();
+        const rat = String(fd.get('rationale') || '').trim();
+        if (!cand) return;
+        try {
+          await api(`/api/glossary/${t.id}/candidates`, {
+            method: 'POST',
+            body: { candidate_translation: cand, rationale: rat },
+          });
+          toast('已添加候选译名', 'success');
+          await refreshTerms();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+
+    const drawerRoot = document.getElementById('drawer-root');
+    drawerRoot.querySelectorAll('[data-drawer-vote]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api(`/api/glossary/candidates/${btn.dataset.drawerVote}/vote`, { method: 'POST' });
+          await refreshTerms();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    });
+
+    drawerRoot.querySelectorAll('[data-drawer-adopt]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api(`/api/glossary/${t.id}/lock`, {
+            method: 'POST',
+            body: { standard_translation: btn.dataset.drawerAdopt, is_locked: true },
+          });
+          toast(`已将「${btn.dataset.drawerAdopt}」锁定为全书标准译名`, 'success');
+          await refreshTerms();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    });
+
+    const comForm = document.getElementById('gl-com-form');
+    if (comForm) {
+      comForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(ev.target);
+        try {
+          await api(`/api/glossary/${t.id}/comments`, { method: 'POST', body: { content: fd.get('content') } });
+          toast('术语讨论已发表', 'success');
+          await refreshTerms();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+  }
+
+  function renderCategoryStrip() {
+    const strip = document.getElementById('gl-cat-strip');
+    if (!strip) return;
+    const countByCat = {};
+    for (const t of allTerms) {
+      countByCat[t.category] = (countByCat[t.category] || 0) + 1;
+    }
+    strip.innerHTML = `
+      <button type="button" class="gl-cat-chip ${categoryFilter === '' ? 'active' : ''}" data-cat="">
+        全部分类 <span class="gl-cat-count">${allTerms.length}</span>
+      </button>
+      ${allCategories
+        .map(
+          (c) => `
+        <button type="button" class="gl-cat-chip ${categoryFilter === c ? 'active' : ''}" data-cat="${esc(c)}">
+          ${esc(c)} <span class="gl-cat-count">${countByCat[c] || 0}</span>
+        </button>`
+        )
+        .join('')}
+    `;
+    strip.querySelectorAll('.gl-cat-chip').forEach((btn) => {
+      btn.onclick = () => {
+        categoryFilter = btn.dataset.cat;
+        renderCategoryStrip();
+        renderTableRegion();
+      };
+    });
+  }
+
+  function renderTableRegion() {
+    const region = document.getElementById('gl-table-region');
+    if (!region || !currentBook) return;
+
+    const terms = getFilteredTerms();
+    const lockedCount = terms.filter((t) => t.is_locked).length;
+    const pendingCount = terms.length - lockedCount;
+
+    region.innerHTML = `
+      <div class="glossary-meta-bar">
+        <div class="text-sm text-muted">
+          《${esc(currentBook.title)}》当前展示 <strong>${terms.length}</strong> 条术语
+          <span style="margin:0 6px;opacity:0.45">|</span>
+          已锁定 <strong style="color:var(--sage)">${lockedCount}</strong> 条
+          <span style="margin:0 6px;opacity:0.45">·</span>
+          待定 <strong style="color:var(--ochre)">${pendingCount}</strong> 条
+        </div>
         ${
           terms.length
-            ? `<div class="glossary-grid">${terms
-                .map(
-                  (t) => `
-              <article class="panel" style="padding:16px 18px;display:flex;flex-direction:column;gap:10px">
-                <div class="flex-between">
-                  <div class="flex-row">
-                    <span class="badge badge-neutral">${esc(t.category)}</span>
-                    <span class="badge ${t.is_locked ? 'badge-已定稿' : 'badge-术语待定'}">${t.is_locked ? '🔒 已锁定标准' : '⏳ 待定讨论'}</span>
-                  </div>
-                  <button class="btn btn-xs" data-occ-term="${t.id}">出现段落索引 ↗</button>
-                </div>
-
-                <div>
-                  <div class="font-serif" style="font-size:18px;font-weight:700">${esc(t.original_term)}</div>
-                  <div style="font-size:15px;color:var(--accent);font-weight:700;margin-top:2px">标准译名：${esc(t.standard_translation)}</div>
-                </div>
-
-                <div class="text-sm" style="color:var(--ink-secondary);line-height:1.65">${esc(t.rationale || '暂无辨析说明')}</div>
-
-                <div style="border-top:1px solid var(--border);padding-top:10px">
-                  <div class="flex-between mb-8">
-                    <span class="text-sm text-muted" style="font-weight:600">候选译名与社区投票（${t.candidates.length}）</span>
-                    ${canContribute() ? `<button class="btn btn-xs" data-add-cand="${t.id}">+ 提议候选译名</button>` : ''}
-                  </div>
-                  ${t.candidates
-                    .map(
-                      (c) => `
-                    <div class="flex-between" style="padding:5px 8px;background:var(--bg);border-radius:5px;margin-bottom:5px">
-                      <div class="text-sm">
-                        <strong>${esc(c.candidate_translation)}</strong>
-                        ${c.rationale ? `<span class="text-muted"> — ${esc(c.rationale.slice(0, 48))}${c.rationale.length > 48 ? '…' : ''}</span>` : ''}
-                      </div>
-                      <div class="flex-row" style="flex-shrink:0">
-                        <button class="btn btn-xs" data-vote-cand="${c.id}">▲ ${c.votes}</button>
-                        ${
-                          isEditor() && c.candidate_translation !== t.standard_translation
-                            ? `<button class="btn btn-xs btn-sage" data-adopt-cand="${t.id}" data-cand-text="${esc(c.candidate_translation)}">采纳锁定</button>`
-                            : ''
-                        }
-                      </div>
-                    </div>`
-                    )
-                    .join('')}
-                </div>
-
-                <div class="flex-between" style="margin-top:auto;padding-top:8px;border-top:1px solid var(--border)">
-                  <button class="btn btn-xs" data-comment-term="${t.id}">附着讨论 (${t.comments.length})</button>
-                  ${
-                    isEditor()
-                      ? `<button class="btn btn-xs ${t.is_locked ? '' : 'btn-sage'}" data-toggle-lock="${t.id}" data-next-lock="${t.is_locked ? 0 : 1}">
-                          ${t.is_locked ? '解锁以便复议' : '锁定为全书标准'}
-                        </button>`
-                      : `<span class="text-sm text-muted">${t.locked_by_name ? '审定：' + esc(t.locked_by_name) : ''}</span>`
-                  }
-                </div>
-              </article>`
-                )
-                .join('')}</div>`
-            : `<div class="panel empty-state">未找到符合条件的术语卡。</div>`
+            ? `<div class="flex-row">
+                <button class="btn btn-xs" id="gl-copy-md-btn" title="将当前筛选结果复制为 Markdown 对照表">复制 Markdown 表格</button>
+              </div>`
+            : ''
         }
       </div>
+
+      ${
+        terms.length
+          ? `<div class="glossary-table-wrap">
+              <table class="glossary-table">
+                <thead>
+                  <tr>
+                    <th class="gl-col-idx">#</th>
+                    <th class="gl-col-orig">
+                      <button type="button" class="gl-sort-btn ${sortKey === 'original_term' ? 'sorted' : ''}" data-sort="original_term">原文词条 ${sortIcon('original_term')}</button>
+                    </th>
+                    <th class="gl-col-trans">
+                      <button type="button" class="gl-sort-btn ${sortKey === 'standard_translation' ? 'sorted' : ''}" data-sort="standard_translation">标准译名 ${sortIcon('standard_translation')}</button>
+                    </th>
+                    <th class="gl-col-meta">
+                      <button type="button" class="gl-sort-btn ${sortKey === 'category' ? 'sorted' : ''}" data-sort="category">分类 / 状态 ${sortIcon('category')}</button>
+                    </th>
+                    <th class="gl-col-rationale">语境变体与辨析说明</th>
+                    <th class="gl-col-actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${terms
+                    .map((t, idx) => {
+                      const extraCands = getExtraCandidates(t);
+                      const commentCount = (t.comments || []).length;
+                      const activityCount = extraCands.length + commentCount;
+                      return `
+                    <tr>
+                      <td class="gl-col-idx">${String(idx + 1).padStart(2, '0')}</td>
+                      <td class="gl-col-orig">
+                        <div class="gl-orig-term">${esc(t.original_term)}</div>
+                        ${t.part_of_speech ? `<span class="gl-pos-tag">${esc(t.part_of_speech)}</span>` : ''}
+                      </td>
+                      <td class="gl-col-trans">
+                        <div class="gl-std-trans">${esc(t.standard_translation)}</div>
+                        ${
+                          extraCands.length
+                            ? `<div class="gl-alt-cands">
+                                ${extraCands
+                                  .slice(0, 2)
+                                  .map(
+                                    (c) => `<span class="gl-alt-pill" data-detail-term="${t.id}" title="点击查看候选译名与投票">候选：${esc(c.candidate_translation)}</span>`
+                                  )
+                                  .join('')}
+                                ${
+                                  extraCands.length > 2
+                                    ? `<span class="gl-alt-pill" data-detail-term="${t.id}">+${extraCands.length - 2}</span>`
+                                    : ''
+                                }
+                              </div>`
+                            : ''
+                        }
+                      </td>
+                      <td class="gl-col-meta">
+                        <div class="gl-meta-stack">
+                          <span class="badge badge-neutral">${esc(t.category)}</span>
+                          <span class="gl-lock-state ${t.is_locked ? 'locked' : 'pending'}">
+                            ${t.is_locked ? '🔒 已锁定' : '⏳ 待定'}
+                          </span>
+                        </div>
+                      </td>
+                      <td class="gl-col-rationale">
+                        ${t.rationale ? esc(t.rationale) : '<span class="text-muted">暂无辨析说明</span>'}
+                      </td>
+                      <td class="gl-col-actions">
+                        <div class="gl-row-actions">
+                          <button class="btn btn-xs" data-occ-term="${t.id}" title="检索全书出现段落">索引</button>
+                          <button class="btn btn-xs" data-detail-term="${t.id}" title="查看候选译名、投票与附着讨论">
+                            详情${activityCount ? ` <span class="gl-count-pill">${activityCount}</span>` : ''}
+                          </button>
+                          ${
+                            isEditor()
+                              ? `<button class="btn btn-xs ${t.is_locked ? '' : 'btn-sage'}" data-toggle-lock="${t.id}" data-next-lock="${t.is_locked ? 0 : 1}" title="${t.is_locked ? '解锁以便复议' : '锁定为全书标准'}">
+                                  ${t.is_locked ? '解锁' : '锁定'}
+                                </button>`
+                              : ''
+                          }
+                        </div>
+                      </td>
+                    </tr>`;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>`
+          : `<div class="panel empty-state">未找到符合条件的术语条目。</div>`
+      }
     `;
 
-    // Events
-    document.getElementById('gl-book-sel').onchange = (e) => {
-      currentSlug = e.target.value;
-      categoryFilter = '';
-      location.hash = `#/glossary/${encodeURIComponent(currentSlug)}`;
-    };
-    let sTimer;
-    document.getElementById('gl-search').oninput = (e) => {
-      searchQ = e.target.value.trim();
-      clearTimeout(sTimer);
-      sTimer = setTimeout(draw, 220);
-    };
-    document.getElementById('gl-cat-sel').onchange = (e) => { categoryFilter = e.target.value; draw(); };
-    document.getElementById('gl-lock-sel').onchange = (e) => { lockedFilter = e.target.value; draw(); };
-
-    // New Glossary Card Modal
-    const newBtn = document.getElementById('gl-new-btn');
-    if (newBtn) {
-      newBtn.onclick = () => {
-        const close = openModal(
-          `新建术语卡 · 《${book.title}》`,
-          `
-            <form id="new-term-form">
-              <div class="mb-8"><label class="text-sm" style="font-weight:600">原文词条（必填）</label><input class="input" style="width:100%" name="original_term" required placeholder="例如：οὐσία / Allegorie / Rule of Law" /></div>
-              <div class="mb-8"><label class="text-sm" style="font-weight:600">建议汉语译名（必填）</label><input class="input" style="width:100%" name="standard_translation" required placeholder="例如：实体 / 寓言 / 法治" /></div>
-              <div class="mb-8">
-                <label class="text-sm" style="font-weight:600">术语分类</label>
-                <select class="select" name="category" style="width:100%">
-                  <option value="核心术语">核心术语</option>
-                  <option value="哲学概念">哲学概念</option>
-                  <option value="人名">人名</option>
-                  <option value="地名">地名</option>
-                  <option value="历史称谓与制度">历史称谓与制度</option>
-                  <option value="神话与典故">神话与典故</option>
-                  <option value="重复意象">重复意象</option>
-                </select>
-              </div>
-              <div class="mb-12"><label class="text-sm" style="font-weight:600">采纳理由与语境辨析</label><textarea class="textarea" name="rationale" rows="3" placeholder="说明词源、学界定译及与相近词的区分…"></textarea></div>
-              ${isEditor() ? `<label class="flex-row mb-12 text-sm"><input type="checkbox" name="is_locked" checked /> 直接锁定为全书标准术语</label>` : ''}
-              <button class="btn btn-primary" type="submit">创建术语卡 (+12 积分)</button>
-            </form>
-          `
-        );
-        document.getElementById('new-term-form').onsubmit = async (ev) => {
-          ev.preventDefault();
-          const fd = new FormData(ev.target);
-          try {
-            await api(`/api/books/${encodeURIComponent(book.slug)}/glossary`, {
-              method: 'POST',
-              body: {
-                original_term: fd.get('original_term'),
-                standard_translation: fd.get('standard_translation'),
-                category: fd.get('category'),
-                rationale: fd.get('rationale'),
-                is_locked: fd.get('is_locked') === 'on',
-              },
-            });
-            toast('新术语卡已创建！', 'success');
-            close();
-            draw();
-          } catch (err) {
-            toast(err.message, 'error');
+    // Sort buttons
+    region.querySelectorAll('[data-sort]').forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.dataset.sort;
+        if (sortKey === key) {
+          if (sortDir === 'asc') {
+            sortDir = 'desc';
+          } else {
+            sortKey = 'default';
+            sortDir = 'asc';
           }
-        };
+        } else {
+          sortKey = key;
+          sortDir = 'asc';
+        }
+        renderTableRegion();
+      };
+    });
+
+    // Copy Markdown table
+    const copyMdBtn = document.getElementById('gl-copy-md-btn');
+    if (copyMdBtn) {
+      copyMdBtn.onclick = async () => {
+        const cleanCell = (v) => String(v || '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+        const header = '| 原文词条 | 标准译名 | 分类 | 状态 | 语境变体与辨析说明 |\n| :--- | :--- | :--- | :--- | :--- |';
+        const rows = terms.map(
+          (t) =>
+            `| ${cleanCell(t.original_term)} | ${cleanCell(t.standard_translation)} | ${cleanCell(t.category)} | ${t.is_locked ? '已锁定' : '待定'} | ${cleanCell(t.rationale || '—')} |`
+        );
+        const md = `## 《${currentBook.title}》术语对照表\n\n${header}\n${rows.join('\n')}\n`;
+        try {
+          await navigator.clipboard.writeText(md);
+          toast(`已复制 Markdown 术语对照表（共 ${terms.length} 条）`, 'success');
+        } catch {
+          toast('浏览器限制剪贴板访问，请手动选中表格复制', 'error');
+        }
       };
     }
 
     // Occurrence Index Drawer
-    root.querySelectorAll('[data-occ-term]').forEach((btn) => {
-      btn.onclick = async () => {
-        openDrawer('正在检索全书出现段落索引…', `<div class="empty-state">检索中…</div>`);
-        const res = await api(`/api/glossary/${btn.dataset.occTerm}/occurrences`);
-        openDrawer(
-          `出现段落索引 · ${res.term.standard_translation}`,
-          `
-            <div class="subcard">
-              <div class="font-serif" style="font-weight:700">${esc(res.term.original_term)} → ${esc(res.term.standard_translation)}</div>
-              <div class="text-sm text-muted mt-8">全书共检出 ${res.total} 处相关段落（点击可直接跳转审校台排查一致性）</div>
-            </div>
-            ${
-              res.occurrences.length
-                ? res.occurrences
-                    .map(
-                      (o) => `
-                  <div class="subcard">
-                    <div class="flex-between mb-8">
-                      <span class="anchor-chip">${esc(o.chapter_title.slice(0, 14))} · #${o.para_index}${o.anchor ? ' ' + esc(o.anchor) : ''}</span>
-                      <span class="badge ${o.has_standard ? 'badge-已定稿' : 'badge-争议中'}">${o.has_standard ? '已用标准译名' : '疑未统一'}</span>
-                    </div>
-                    <div class="font-serif text-sm mb-8" style="color:var(--ink-secondary)">${esc(o.current_translation.slice(0, 140))}${o.current_translation.length > 140 ? '…' : ''}</div>
-                    <a class="btn btn-xs btn-indigo" href="#/workbench/${encodeURIComponent(book.slug)}/${o.chapter_id}?para=${o.id}" onclick="document.getElementById('drawer-root').innerHTML=''">跳转至该段审校 →</a>
-                  </div>`
-                    )
-                    .join('')
-                : `<div class="empty-state">暂未在正文中匹配到该词条。</div>`
-            }
-          `
-        );
-      };
+    region.querySelectorAll('[data-occ-term]').forEach((btn) => {
+      btn.onclick = () => openOccurrenceDrawer(btn.dataset.occTerm);
     });
 
-    // Add candidate
-    root.querySelectorAll('[data-add-cand]').forEach((btn) => {
-      btn.onclick = async () => {
-        const cand = prompt('请输入新的候选汉语译名：');
-        if (!cand || !cand.trim()) return;
-        const rat = prompt('请输入提议理由（选填）：', '') || '';
-        try {
-          await api(`/api/glossary/${btn.dataset.addCand}/candidates`, {
-            method: 'POST',
-            body: { candidate_translation: cand.trim(), rationale: rat.trim() },
-          });
-          toast('已添加候选译名', 'success');
-          draw();
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
+    // Term Detail / Candidates / Discussion Drawer
+    region.querySelectorAll('[data-detail-term]').forEach((btn) => {
+      btn.onclick = () => openTermDetailDrawer(btn.dataset.detailTerm);
     });
 
-    // Vote candidate
-    root.querySelectorAll('[data-vote-cand]').forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          await api(`/api/glossary/candidates/${btn.dataset.voteCand}/vote`, { method: 'POST' });
-          draw();
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
-    });
-
-    // Adopt candidate & lock
-    root.querySelectorAll('[data-adopt-cand]').forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          await api(`/api/glossary/${btn.dataset.adoptCand}/lock`, {
-            method: 'POST',
-            body: { standard_translation: btn.dataset.candText, is_locked: true },
-          });
-          toast(`已将「${btn.dataset.candText}」锁定为全书标准译名`, 'success');
-          draw();
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
-    });
-
-    // Toggle lock
-    root.querySelectorAll('[data-toggle-lock]').forEach((btn) => {
+    // Inline Quick Lock Toggle for editors
+    region.querySelectorAll('[data-toggle-lock]').forEach((btn) => {
       btn.onclick = async () => {
         const nextLock = btn.dataset.nextLock === '1';
         try {
@@ -291,62 +525,132 @@ export async function renderGlossary(root, slugParam) {
             body: { is_locked: nextLock },
           });
           toast(nextLock ? '已锁定为全书标准术语' : '已解锁术语，允许社区继续讨论', 'success');
-          draw();
+          await refreshTerms();
         } catch (err) {
           toast(err.message, 'error');
         }
       };
     });
-
-    // Term comments drawer
-    const termById = new Map(terms.map((t) => [String(t.id), t]));
-    root.querySelectorAll('[data-comment-term]').forEach((btn) => {
-      btn.onclick = () => {
-        const t = termById.get(btn.dataset.commentTerm);
-        if (!t) return;
-        openDrawer(
-          `术语附着讨论 · ${t.standard_translation}`,
-          `
-            <div class="subcard"><strong>${esc(t.original_term)}</strong> → ${esc(t.standard_translation)}</div>
-            ${
-              t.comments.length
-                ? t.comments
-                    .map(
-                      (cm) => `<div class="subcard"><div class="flex-between mb-8"><strong>${esc(cm.author_name)}</strong><span class="text-sm text-muted">${formatTime(cm.created_at)}</span></div><div class="text-sm">${esc(cm.content)}</div></div>`
-                    )
-                    .join('')
-                : `<p class="text-sm text-muted">暂无讨论，欢迎就该术语译法发表学术意见。</p>`
-            }
-            ${
-              canContribute()
-                ? `<form id="gl-com-form" class="mt-12">
-                    <textarea class="textarea mb-8" name="content" rows="3" required placeholder="输入针对该术语卡的讨论意见…"></textarea>
-                    <button class="btn btn-sm btn-primary" type="submit">发表评论</button>
-                  </form>`
-                : ''
-            }
-          `
-        );
-        const f = document.getElementById('gl-com-form');
-        if (f) {
-          f.onsubmit = async (ev) => {
-            ev.preventDefault();
-            const fd = new FormData(ev.target);
-            try {
-              await api(`/api/glossary/${t.id}/comments`, { method: 'POST', body: { content: fd.get('content') } });
-              toast('术语讨论已发表', 'success');
-              document.getElementById('drawer-root').innerHTML = '';
-              draw();
-            } catch (err) {
-              toast(err.message, 'error');
-            }
-          };
-        }
-      };
-    });
   }
 
-  await draw();
+  async function refreshTerms() {
+    const data = await api(`/api/books/${encodeURIComponent(currentSlug)}/glossary`);
+    currentBook = data.book;
+    allCategories = data.categories || [];
+    allTerms = data.terms || [];
+    renderCategoryStrip();
+    renderTableRegion();
+    if (activeDetailTermId && document.getElementById('drawer-root')?.children.length) {
+      openTermDetailDrawer(activeDetailTermId);
+    } else {
+      activeDetailTermId = null;
+    }
+  }
+
+  // Initial load + static page shell
+  const initialData = await api(`/api/books/${encodeURIComponent(currentSlug)}/glossary`);
+  currentBook = initialData.book;
+  allCategories = initialData.categories || [];
+  allTerms = initialData.terms || [];
+
+  root.innerHTML = `
+    <div class="container">
+      <div class="flex-between mb-12">
+        <div>
+          <h1 class="font-serif" style="margin:0;font-size:24px">全书术语对照表（Glossary）</h1>
+          <div class="text-sm text-muted">统一管理人名、地名、历史称谓、哲学概念与重复意象；已锁定标准术语将自动触发审校台一致性提醒。</div>
+        </div>
+        <div class="flex-row">
+          <a class="btn btn-sm" href="#/book/${encodeURIComponent(currentBook.slug)}">书目详情</a>
+          ${canContribute() ? `<button class="btn btn-sm btn-primary" id="gl-new-btn">+ 新建术语</button>` : ''}
+        </div>
+      </div>
+
+      <section class="filter-bar">
+        <select class="select" id="gl-book-sel" style="min-width:220px">
+          ${books.map((b) => `<option value="${esc(b.slug)}" ${b.slug === currentSlug ? 'selected' : ''}>${esc(b.title)} (${b.glossary_count})</option>`).join('')}
+        </select>
+        <input type="search" class="input" id="gl-search" value="${esc(searchQ)}" placeholder="检索原文词条、译名或辨析说明…" style="flex:1;min-width:200px" />
+        <select class="select" id="gl-lock-sel">
+          <option value="">全部状态</option>
+          <option value="1">已锁定标准</option>
+          <option value="0">待定 / 讨论中</option>
+        </select>
+      </section>
+
+      <div class="glossary-cat-strip" id="gl-cat-strip"></div>
+      <div id="gl-table-region"></div>
+    </div>
+  `;
+
+  // Bind persistent shell controls
+  document.getElementById('gl-book-sel').onchange = (e) => {
+    currentSlug = e.target.value;
+    location.hash = `#/glossary/${encodeURIComponent(currentSlug)}`;
+  };
+  document.getElementById('gl-search').oninput = (e) => {
+    searchQ = e.target.value.trim();
+    renderTableRegion();
+  };
+  document.getElementById('gl-lock-sel').onchange = (e) => {
+    lockedFilter = e.target.value;
+    renderTableRegion();
+  };
+
+  // New Glossary Term Modal
+  const newBtn = document.getElementById('gl-new-btn');
+  if (newBtn) {
+    newBtn.onclick = () => {
+      const close = openModal(
+        `新建术语 · 《${currentBook.title}》`,
+        `
+          <form id="new-term-form">
+            <div class="mb-8"><label class="text-sm" style="font-weight:600">原文词条（必填）</label><input class="input" style="width:100%" name="original_term" required placeholder="例如：οὐσία / Allegorie / Rule of Law" /></div>
+            <div class="mb-8"><label class="text-sm" style="font-weight:600">建议汉语译名（必填）</label><input class="input" style="width:100%" name="standard_translation" required placeholder="例如：实体 / 寓言 / 法治" /></div>
+            <div class="mb-8">
+              <label class="text-sm" style="font-weight:600">术语分类</label>
+              <select class="select" name="category" style="width:100%">
+                <option value="核心术语">核心术语</option>
+                <option value="哲学概念">哲学概念</option>
+                <option value="人名">人名</option>
+                <option value="地名">地名</option>
+                <option value="历史称谓与制度">历史称谓与制度</option>
+                <option value="神话与典故">神话与典故</option>
+                <option value="重复意象">重复意象</option>
+              </select>
+            </div>
+            <div class="mb-12"><label class="text-sm" style="font-weight:600">采纳理由与语境辨析</label><textarea class="textarea" name="rationale" rows="3" placeholder="说明词源、学界定译及与相近词的区分…"></textarea></div>
+            ${isEditor() ? `<label class="flex-row mb-12 text-sm"><input type="checkbox" name="is_locked" checked /> 直接锁定为全书标准术语</label>` : ''}
+            <button class="btn btn-primary" type="submit">创建术语 (+12 积分)</button>
+          </form>
+        `
+      );
+      document.getElementById('new-term-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(ev.target);
+        try {
+          await api(`/api/books/${encodeURIComponent(currentBook.slug)}/glossary`, {
+            method: 'POST',
+            body: {
+              original_term: fd.get('original_term'),
+              standard_translation: fd.get('standard_translation'),
+              category: fd.get('category'),
+              rationale: fd.get('rationale'),
+              is_locked: fd.get('is_locked') === 'on',
+            },
+          });
+          toast('新术语已添加到对照表！', 'success');
+          close();
+          await refreshTerms();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    };
+  }
+
+  renderCategoryStrip();
+  renderTableRegion();
 }
 
 // ============================================================
