@@ -909,5 +909,196 @@ export async function cloudApi(pathWithQuery, options = {}) {
     };
   }
 
+  // --- Admin User Management ---
+  const admUserMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)$/);
+  if (method === 'PATCH' && admUserMatch) {
+    const uid = decodeURIComponent(admUserMatch[1]);
+    const patch = {};
+    if (body.role) patch.role = body.role;
+    if (body.is_banned !== undefined) patch.status = body.is_banned ? 'banned' : 'active';
+    else if (body.is_throttled !== undefined) patch.status = body.is_throttled ? 'throttled' : 'active';
+    await sbFetch(`/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}`, { method: 'PATCH', body: patch });
+    return { ok: true };
+  }
+
+  // --- Admin Book Management ---
+  const admBookMatch = pathname.match(/^\/api\/admin\/books\/(\d+)$/);
+  if (method === 'PATCH' && admBookMatch) {
+    const patch = {};
+    if (body.status !== undefined) patch.status = body.status;
+    if (body.is_published !== undefined) patch.is_published = Boolean(body.is_published);
+    await sbFetch(`/rest/v1/books?id=eq.${admBookMatch[1]}`, { method: 'PATCH', body: patch });
+    return { ok: true };
+  }
+
+  // --- Resolve Errata Ticket ---
+  const resErrMatch = pathname.match(/^\/api\/errata\/(\d+)\/resolve$/);
+  if (method === 'POST' && resErrMatch) {
+    const me = await getCurrentProfile();
+    await sbFetch(`/rest/v1/errata_tickets?id=eq.${resErrMatch[1]}`, {
+      method: 'PATCH',
+      body: {
+        status: body.status || 'resolved',
+        resolution_note: body.resolution_note || '',
+        resolved_by: me?.id || null,
+        resolved_at: new Date().toISOString(),
+      },
+    });
+    return { ok: true };
+  }
+
   throw new Error(`云端模式暂未支持该接口：${method} ${pathname}`);
+}
+
+/**
+ * Admin-only browser importer: upserts full corpus.json (14 books, 98 chapters, 8,494 paragraphs, 460 glossary cards)
+ * directly to Supabase via authenticated Admin JWT + RLS.
+ */
+export async function importCorpusToCloud(corpus, onProgress = () => {}) {
+  const me = await getCurrentProfile();
+  if (!me || me.role !== 'admin') {
+    throw new Error('仅平台管理员可执行全量书库导入操作。');
+  }
+  const booksList = Array.isArray(corpus?.books) ? corpus.books : [];
+  if (!booksList.length) {
+    throw new Error('无效的 corpus.json 文件（未找到 books 数组）。');
+  }
+
+  const dbBooks = (await sbFetch('/rest/v1/books?select=id,slug')) || [];
+  const bookIdBySlug = new Map(dbBooks.map((b) => [b.slug, b.id]));
+
+  let importedParas = 0;
+  let importedGlossary = 0;
+  const totalBooks = booksList.length;
+
+  for (let bi = 0; bi < totalBooks; bi++) {
+    const b = booksList[bi];
+    onProgress({
+      stage: 'book',
+      bookIndex: bi + 1,
+      totalBooks,
+      bookTitle: b.title,
+      importedParas,
+      importedGlossary,
+    });
+
+    let bookId = bookIdBySlug.get(b.slug);
+    if (!bookId) {
+      const inserted = await sbFetch('/rest/v1/books?on_conflict=slug', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=representation',
+        body: {
+          slug: b.slug,
+          title: b.title,
+          original_title: b.original_title || '',
+          author: b.author || '',
+          author_original: b.author_original || '',
+          author_dates: b.author_dates || '',
+          era: b.era || '',
+          category: b.category || '',
+          language: b.language || '',
+          source_edition: b.source_edition || '',
+          source_url: b.source_url || '',
+          copyright_status: b.copyright_status || '',
+          license_name: b.license_name || 'CC BY-SA 4.0',
+          status: b.status || '校对中',
+          cover_color: b.cover_color || '#284664',
+          summary: b.summary || '',
+          style_guide: b.style_guide || '',
+          pdf_filename: b.pdf_filename || '',
+          page_count: b.page_count || 0,
+          is_published: true,
+        },
+      });
+      bookId = inserted?.[0]?.id;
+      if (bookId) bookIdBySlug.set(b.slug, bookId);
+    }
+    if (!bookId) continue;
+
+    // Fetch existing chapters for this book
+    const dbChs = (await sbFetch(`/rest/v1/chapters?book_id=eq.${bookId}&select=id,chapter_index`)) || [];
+    const chIdByIdx = new Map(dbChs.map((c) => [c.chapter_index, c.id]));
+
+    for (const ch of b.chapters || []) {
+      let chId = chIdByIdx.get(ch.chapter_index);
+      if (!chId) {
+        const insCh = await sbFetch('/rest/v1/chapters?on_conflict=book_id,chapter_index', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=representation',
+          body: {
+            book_id: bookId,
+            chapter_index: ch.chapter_index,
+            title: ch.title || `第 ${ch.chapter_index} 章`,
+            status: ch.status || (b.slug === 'poetics' ? '已定稿' : '校对中'),
+            start_page: ch.start_page || 0,
+            end_page: ch.end_page || 0,
+          },
+        });
+        chId = insCh?.[0]?.id;
+        if (chId) chIdByIdx.set(ch.chapter_index, chId);
+      }
+      if (!chId) continue;
+
+      const paras = ch.paragraphs || [];
+      const BATCH = 120;
+      for (let i = 0; i < paras.length; i += BATCH) {
+        const slice = paras.slice(i, i + BATCH).map((p) => {
+          const tr = p.current_translation || p.ai_draft || '';
+          const st = b.slug === 'poetics' ? '已定稿' : p.status || (p.para_index <= 3 ? '已定稿' : '待初校');
+          return {
+            book_id: bookId,
+            chapter_id: chId,
+            para_index: p.para_index,
+            anchor: p.anchor || '',
+            original_text: p.original_text || '',
+            ai_draft: p.ai_draft || tr,
+            current_translation: tr,
+            status: st,
+            current_version: st === '已定稿' ? 2 : 1,
+          };
+        });
+        await sbFetch('/rest/v1/paragraphs?on_conflict=chapter_id,para_index', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: slice,
+        });
+        importedParas += slice.length;
+        onProgress({
+          stage: 'paragraphs',
+          bookIndex: bi + 1,
+          totalBooks,
+          bookTitle: b.title,
+          importedParas,
+          importedGlossary,
+        });
+      }
+    }
+
+    // Glossary (skip duplicates by original_term)
+    const existingGl = (await sbFetch(`/rest/v1/glossary?book_id=eq.${bookId}&select=original_term`)) || [];
+    const existingSet = new Set(existingGl.map((g) => g.original_term));
+    const newGl = (b.glossary || [])
+      .filter((g) => g.original_term && !existingSet.has(g.original_term))
+      .map((g) => ({
+        book_id: bookId,
+        original_term: g.original_term,
+        standard_translation: g.standard_translation || '',
+        category: g.category || '核心术语',
+        rationale: g.rationale || '',
+        is_locked: Boolean(g.is_locked),
+        status: g.is_locked ? '已锁定' : '待定',
+      }));
+    if (newGl.length) {
+      for (let i = 0; i < newGl.length; i += 100) {
+        await sbFetch('/rest/v1/glossary', {
+          method: 'POST',
+          prefer: 'return=minimal',
+          body: newGl.slice(i, i + 100),
+        });
+        importedGlossary += Math.min(100, newGl.length - i);
+      }
+    }
+  }
+
+  return { ok: true, importedParas, importedGlossary, totalBooks };
 }
