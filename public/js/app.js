@@ -84,7 +84,7 @@ function renderTopbar(currentRoute) {
       </div>
 
       <div class="nav-right">
-        <button class="user-pill" id="open-account-btn" title="切换演示角色或登录/注册">
+        <button class="user-pill" id="open-account-btn" title="${state.cloudMode ? '登录或注册账号' : '切换演示角色或登录/注册'}">
           ${
             u
               ? `<span class="avatar" style="background:${esc(u.avatar_color)}">${esc(u.display_name.slice(0, 1))}</span>
