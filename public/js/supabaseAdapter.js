@@ -939,12 +939,62 @@ export async function cloudApi(pathWithQuery, options = {}) {
     };
   }
 
+  // Helper to hydrate a single static-shard paragraph into Postgres for Admin writes
+  async function ensureParagraphRow(pid, me) {
+    if (pid > 0) {
+      const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=*`);
+      return ps?.[0] || null;
+    }
+    const staticPara = staticParaLookup.get(pid);
+    if (!staticPara) throw new Error('未找到该段落，请刷新页面后重试');
+    if (me?.role !== 'admin') {
+      throw new Error('本章节尚未同步至云端数据库，请联系管理员激活本章后再提交修改');
+    }
+    let realChapterId = staticPara.chapter_id;
+    if (!realChapterId || realChapterId < 0) {
+      const insCh = await sbFetch('/rest/v1/chapters?on_conflict=book_id,chapter_index', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=representation',
+        body: {
+          book_id: staticPara.book_id,
+          chapter_index: staticPara.chapter_index,
+          title: staticPara.chapter_title || `第 ${staticPara.chapter_index} 章`,
+          status: '待初校',
+        },
+      });
+      realChapterId = insCh?.[0]?.id;
+    }
+    if (!realChapterId) throw new Error('激活云端章节失败');
+    const insPara = await sbFetch('/rest/v1/paragraphs?on_conflict=chapter_id,para_index', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=representation',
+      body: {
+        book_id: staticPara.book_id,
+        chapter_id: realChapterId,
+        para_index: staticPara.para_index,
+        anchor: staticPara.anchor || '',
+        original_text: staticPara.original_text || '',
+        ai_draft: staticPara.ai_draft || '',
+        current_translation: staticPara.current_translation || '',
+        status: staticPara.status || '待初校',
+        current_version: staticPara.current_version || 1,
+      },
+    });
+    return insPara?.[0] || null;
+  }
+
   // --- Live Glossary Check ---
-  const chkMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/check-glossary$/);
+  const chkMatch = pathname.match(/^\/api\/paragraphs\/(-?\d+)\/check-glossary$/);
   if (method === 'POST' && chkMatch) {
     const pid = Number(chkMatch[1]);
-    const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=*`);
-    const para = ps?.[0];
+    let para = null;
+    if (pid < 0) {
+      para = staticParaLookup.get(pid) || null;
+    } else {
+      const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=*`);
+      para = ps?.[0] || null;
+    }
+    if (!para) return { warnings: [], diff: computeDiff('', body.proposed_text || ''), risk: { isRiskHold: false, riskReason: '' } };
     const glossary = await sbFetch(`/rest/v1/glossary?book_id=eq.${para.book_id}&is_locked=eq.true&select=*`);
     const diff = computeDiff(para.current_translation, body.proposed_text || '');
     const warnings = checkGlossary(para.original_text, para.current_translation, body.proposed_text || '', glossary);
@@ -962,14 +1012,14 @@ export async function cloudApi(pathWithQuery, options = {}) {
   }
 
   // --- Submit Revision Proposal (enforced by RLS!) ---
-  const propMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/proposals$/);
+  const propMatch = pathname.match(/^\/api\/paragraphs\/(-?\d+)\/proposals$/);
   if (method === 'POST' && propMatch) {
     const me = await getCurrentProfile();
     if (!me) throw new Error('请先登录后再提交修订');
-    const pid = Number(propMatch[1]);
-    const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=*`);
-    const para = ps?.[0];
+    const rawPid = Number(propMatch[1]);
+    const para = await ensureParagraphRow(rawPid, me);
     if (!para) throw new Error('未找到该段落');
+    const pid = para.id;
     if (body.agreed_license && !me.agreed_license) {
       await sbFetch(`/rest/v1/profiles?id=eq.${me.id}`, {
         method: 'PATCH',
@@ -1006,6 +1056,7 @@ export async function cloudApi(pathWithQuery, options = {}) {
     });
     return {
       id: inserted?.[0]?.id,
+      paragraph_id: pid,
       status: isRiskHold ? 'risk_hold' : 'pending_discussion',
       message: isRiskHold ? '触发风控拦截，已转入编辑待审队列' : '修订建议已提交！编辑审核前将以讨论形式展示。',
     };

@@ -4,6 +4,7 @@ import {
   state,
   statusBadge,
   renderDiffHtml,
+  computeLocalDiff,
   formatTime,
   toast,
   highlightGlossaryTerms,
@@ -137,8 +138,12 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
   // Only open inline editor automatically when navigated via ?para=ID; otherwise keep pure clean dual-column view
   let editingParaId = queryParams.get('para') ? Number(queryParams.get('para')) : null;
   let editingDetail = null;
+  let editingInitialCaret = null;
   let focusedParaId = null;
   const detailCache = new Map();
+
+  // Unified pending edits bag (persisted per-paragraph in localStorage until batch submitted from top-right)
+  const pendingEdits = new Map(); // paraId -> { paraId, para_index, anchor, original_text, baseText, text, status, _static }
 
   // Translator-note writing state — ALWAYS collapsed by default
   let noteMode = false;
@@ -160,7 +165,80 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
   function autoSizeTextarea(el) {
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.max(120, el.scrollHeight)}px`;
+    el.style.height = `${Math.max(40, el.scrollHeight)}px`;
+  }
+
+  function hydratePendingEditsFromDrafts() {
+    if (!chapterData?.paragraphs) return;
+    for (const p of chapterData.paragraphs) {
+      const baseText = p.current_translation || '';
+      const existing = pendingEdits.get(p.id);
+      if (existing) {
+        if (existing.text === baseText) {
+          pendingEdits.delete(p.id);
+          clearDraft(p.id);
+        } else {
+          existing.baseText = baseText;
+          existing.para_index = p.para_index;
+          existing.anchor = p.anchor;
+          existing.status = p.status;
+          existing._static = p._static;
+        }
+        continue;
+      }
+      const d = readDraft(p.id);
+      if (d && typeof d.text === 'string' && d.text !== baseText) {
+        pendingEdits.set(p.id, {
+          paraId: p.id,
+          para_index: p.para_index,
+          anchor: p.anchor,
+          original_text: p.original_text || '',
+          baseText,
+          text: d.text,
+          status: p.status,
+          _static: p._static,
+        });
+      }
+    }
+  }
+
+  function setPendingEdit(p, newText) {
+    if (!p) return;
+    const baseText = p.current_translation || '';
+    if (newText === baseText) {
+      pendingEdits.delete(p.id);
+      clearDraft(p.id);
+    } else {
+      pendingEdits.set(p.id, {
+        paraId: p.id,
+        para_index: p.para_index,
+        anchor: p.anchor,
+        original_text: p.original_text || '',
+        baseText,
+        text: newText,
+        status: p.status,
+        _static: p._static,
+      });
+      writeDraft(p.id, newText, baseText);
+    }
+    syncSubmitButton();
+  }
+
+  function discardPendingEdit(paraId) {
+    pendingEdits.delete(paraId);
+    clearDraft(paraId);
+    syncSubmitButton();
+    patchRow(paraId);
+  }
+
+  function syncSubmitButton() {
+    const btn = document.getElementById('wb-batch-submit-btn');
+    if (!btn) return;
+    const n = pendingEdits.size;
+    btn.disabled = n === 0;
+    btn.classList.toggle('has-changes', n > 0);
+    btn.innerHTML = n > 0 ? `提交修改 <span class="wb-submit-count">${n}</span>` : `提交修改`;
+    btn.title = n > 0 ? `已暂存 ${n} 处修改，点击统一核对并提交` : '直接点击右侧译文即可原地修改，完成后统一提交';
   }
 
   async function fetchParaDetail(paraId, force = false) {
@@ -180,6 +258,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     if (searchQ) qs.set('q', searchQ);
     chapterData = await api(`/api/chapters/${chapterId}/paragraphs?${qs.toString()}`);
     detailCache.clear();
+    hydratePendingEditsFromDrafts();
 
     if (editingParaId && !chapterData.paragraphs.some((p) => p.id === editingParaId)) {
       try {
@@ -240,11 +319,6 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       aiBtn.classList.toggle('active', showAiCompare);
       aiBtn.setAttribute('aria-pressed', showAiCompare ? 'true' : 'false');
     }
-    const autoBtn = document.getElementById('wb-auto-next');
-    if (autoBtn) {
-      autoBtn.classList.toggle('active', autoAdvance);
-      autoBtn.setAttribute('aria-pressed', autoAdvance ? 'true' : 'false');
-    }
     const noteBtn = document.getElementById('wb-note-mode');
     if (noteBtn) {
       noteBtn.classList.toggle('active', noteMode);
@@ -254,6 +328,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     if (shell) shell.classList.toggle('is-note-mode', noteMode);
     const banner = document.getElementById('wb-note-mode-bar');
     if (banner) banner.hidden = !noteMode;
+    syncSubmitButton();
   }
 
   function getChapterStats() {
@@ -332,11 +407,11 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       `
         <dl class="kbd-list">
           <dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>下一段 / 上一段（浏览模式）</dd>
-          <dt><kbd>Enter</kbd></dt><dd>校译当前选中段落</dd>
+          <dt><kbd>Enter</kbd></dt><dd>直接原地编辑当前选中段落</dd>
           <dt><kbd>/</kbd></dt><dd>聚焦段落检索</dd>
-          <dt><kbd>⌘</kbd>/<kbd>Ctrl</kbd> + <kbd>Enter</kbd></dt><dd>提交本段译文（开启「连续校译」时自动进入下一段）</dd>
-          <dt><kbd>Alt</kbd> + <kbd>↓</kbd> / <kbd>↑</kbd></dt><dd>编辑中直接跳到下一段 / 上一段（草稿自动保留）</dd>
-          <dt><kbd>Esc</kbd></dt><dd>退出编辑（未提交内容自动存为本地草稿）</dd>
+          <dt><kbd>⌘</kbd>/<kbd>Ctrl</kbd> + <kbd>Enter</kbd></dt><dd>打开右上角「提交修改」面板，统一提交本次所有改动</dd>
+          <dt><kbd>Alt</kbd> + <kbd>↓</kbd> / <kbd>↑</kbd></dt><dd>编辑中直接跳到下一段 / 上一段（修改自动暂存）</dd>
+          <dt><kbd>Esc</kbd></dt><dd>结束当前段编辑或收起译注面板（修改保持暂存）</dd>
           <dt><kbd>?</kbd></dt><dd>打开本帮助</dd>
         </dl>
       `,
@@ -377,12 +452,13 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
                 <button type="button" class="ghost-btn" id="wb-font-inc" aria-label="放大字号">A+</button>
               </span>
               <button type="button" class="ghost-btn ${showAiCompare ? 'active' : ''}" id="wb-toggle-ai" style="${hasAnyAiDraft ? '' : 'display:none'}" title="在译文栏中显示与 AI 初译草稿的差异">AI 对比</button>
-              <button type="button" class="ghost-btn ${autoAdvance ? 'active' : ''}" id="wb-auto-next" title="提交后自动进入下一段继续校译">连续校译</button>
               <button type="button" class="ghost-btn ${noteMode ? 'active' : ''}" id="wb-note-mode" aria-pressed="${noteMode ? 'true' : 'false'}" title="展开译注定位模式：选定译文位置后编写译注（默认收起）">编写译注</button>
               <span class="subbar-sep"></span>
               <a class="ghost-btn" href="#/glossary/${encodeURIComponent(book.slug)}">术语表</a>
               <a class="ghost-btn" href="#/read/${encodeURIComponent(book.slug)}/${chapter.id}">阅读</a>
               <button type="button" class="ghost-btn icon-only" id="wb-help" title="键盘快捷键 ( ? )" aria-label="键盘快捷键">?</button>
+              <span class="subbar-sep"></span>
+              <button type="button" class="wb-submit-batch-btn" id="wb-batch-submit-btn" disabled title="直接点击右侧译文即可原地修改，完成后统一提交">提交修改</button>
             </div>
           </div>
         </div>
@@ -438,12 +514,6 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       syncToolbarState();
       renderStream();
     };
-    document.getElementById('wb-auto-next').onclick = () => {
-      autoAdvance = !autoAdvance;
-      localStorage.setItem('wb_auto_next', autoAdvance ? '1' : '0');
-      syncToolbarState();
-      toast(autoAdvance ? '已开启连续校译：提交后自动进入下一段' : '已关闭连续校译');
-    };
     const toggleNoteMode = (force) => {
       const next = typeof force === 'boolean' ? force : !noteMode;
       noteMode = next;
@@ -463,153 +533,88 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     document.getElementById('wb-note-mode').onclick = () => toggleNoteMode();
     document.getElementById('wb-note-mode-exit').onclick = () => toggleNoteMode(false);
     document.getElementById('wb-help').onclick = openHelpModal;
+    document.getElementById('wb-batch-submit-btn').onclick = () => openBatchSubmitModal();
 
     bindStreamDelegation(document.getElementById('wb-stream'));
+    syncSubmitButton();
     renderHead();
     renderStream();
   }
 
   function renderInlineEditorHtml(p, detail) {
     const proposals = detail?.proposals || [];
-    const versions = detail?.versions || [];
-    const comments = detail?.comments || [];
-    const annotations = detail?.annotations || [];
-    const errata = detail?.errata || [];
     const glossaryWarnings = detail?.glossaryWarnings || [];
     const pendingCount = proposals.filter((x) => x.status === 'pending_discussion' || x.status === 'risk_hold').length;
-    const notesCount = comments.length + annotations.length;
     const lockedForContributor = p.status === '已定稿' && state.user && state.user.role === 'contributor';
     const isFirstTrans = !String(p.current_translation || '').trim();
-    const draft = readDraft(p.id);
-    const useDraft = draft && draft.text && draft.text !== p.current_translation;
-    const initialText = useDraft ? draft.text : p.current_translation || '';
-    const hasAi = String(p.ai_draft || '').trim() && p.ai_draft !== p.current_translation;
+    const staged = pendingEdits.get(p.id);
+    const initialText = staged ? staged.text : p.current_translation || '';
+    const isDirty = initialText !== (p.current_translation || '');
+    const hasAi = String(p.ai_draft || '').trim() && p.ai_draft !== initialText;
+    const blockedStatic = Boolean(p._static && state.user?.role !== 'admin');
 
     let bodyHtml = '';
-    if (!detail) {
-      bodyHtml = `<div class="wb-subtle-empty">正在打开编辑区…</div>`;
-    } else if (p._static) {
-      bodyHtml = `
-        <div class="wb-inline-editor wb-inline-note">
-          <div class="wb-note-title">本章当前为原著只读预览</div>
-          <p class="wb-note-text">
-            ${
-              state.user?.role === 'admin'
-                ? '本章节原文已就绪，点击下方按钮即可一键写入云端数据库并开放直接校译。'
-                : '本章节原文已开放阅读，正在等待管理员激活云端数据库后提交首译或修订。'
-            }
-          </p>
-          ${
-            state.user?.role === 'admin'
-              ? `<button type="button" class="btn btn-primary btn-sm" id="wb-activate-chapter-btn">激活本章云端校译</button>`
-              : ''
-          }
-        </div>`;
-    } else if (!canContribute()) {
+    if (!canContribute()) {
       const hasTrans = String(p.current_translation || '').trim().length > 0;
       bodyHtml = `
-        <div class="mb-8">${hasTrans ? esc(p.current_translation) : '<span class="wb-untranslated-hint">（暂未翻译）</span>'}</div>
-        <div class="wb-inline-note-line">登录后即可在此直接修改译文或参与讨论。<button type="button" class="link-btn" data-open-login>登录 / 注册</button></div>
+        <div class="wb-trans-view">${hasTrans ? esc(p.current_translation) : '<span class="wb-untranslated-hint">（暂未翻译）</span>'}</div>
+        <div class="wb-seamless-bar">
+          <span class="wb-seamless-status">登录后即可直接在此修改译文 <button type="button" class="link-btn" data-open-login>登录 / 注册</button></span>
+          <span class="wb-seamless-tools">
+            <button type="button" class="wb-micro-link" id="wb-exit-edit">完成</button>
+          </span>
+        </div>
       `;
     } else if (lockedForContributor) {
       bodyHtml = `
-        <div class="mb-8">${esc(p.current_translation)}</div>
-        <div class="wb-inline-note-line">本段已定稿锁定；如有微瑕，可在「讨论与历史 → 状态」中提交勘误工单。</div>
+        <div class="wb-trans-view">${esc(p.current_translation)}</div>
+        <div class="wb-seamless-bar">
+          <span class="wb-seamless-status">本段已定稿锁定；如有微瑕可在「讨论与历史」提交勘误</span>
+          <span class="wb-seamless-tools">
+            <button type="button" class="wb-micro-link" data-open-drawer="${p.id}" data-drawer-tab="status">提交勘误</button>
+            <button type="button" class="wb-micro-link" id="wb-exit-edit">完成</button>
+          </span>
+        </div>
+      `;
+    } else if (blockedStatic) {
+      bodyHtml = `
+        <div class="wb-trans-view">${esc(p.current_translation)}</div>
+        <div class="wb-seamless-bar">
+          <span class="wb-seamless-status">本章节尚未同步至云端数据库，暂供只读预览</span>
+          <span class="wb-seamless-tools">
+            <button type="button" class="wb-micro-link" id="wb-exit-edit">完成</button>
+          </span>
+        </div>
       `;
     } else {
       bodyHtml = `
-        ${state.user.is_throttled ? `<div class="alert alert-danger text-sm">当前账号处于风控限流期，提交将进入编辑待审队列。</div>` : ''}
-        ${
-          useDraft
-            ? `<div class="wb-draft-note" id="wb-draft-note">
-                <span>已恢复本段未提交的本地草稿${draft.t ? `（${new Date(draft.t).toLocaleString('zh-CN', { hour12: false }).slice(0, 16)}）` : ''}</span>
-                <button type="button" class="link-btn" id="prop-discard-draft">放弃草稿</button>
-              </div>`
-            : ''
-        }
-        <div class="wb-inline-editor">
-          <div class="wb-editor-tools">
-            <span class="wb-editor-label">${isFirstTrans ? '撰写首译' : '修订译文'}</span>
-            <span class="wb-editor-tools-spacer"></span>
-            <button type="button" class="wb-tool-btn" id="prop-add-note" title="在当前光标或选中词句位置编写译注">编写译注</button>
-            ${hasAi ? `<button type="button" class="wb-tool-btn" id="prop-insert-ai" title="用 AI 初译草稿替换编辑框内容">填入 AI 初译</button>` : ''}
-            ${!isFirstTrans ? `<button type="button" class="wb-tool-btn" id="prop-reset" title="还原为当前正式译文">还原</button>` : ''}
-            <span class="wb-char-count" id="prop-count">${countChars(initialText)} 字</span>
-          </div>
-          <textarea class="wb-editor-textarea" id="prop-text" spellcheck="false" placeholder="${isFirstTrans ? '对照左侧原文，直接撰写首版中文译文…' : '在此直接修改译文…'}">${esc(initialText)}</textarea>
-          <div id="prop-live-check"></div>
-
-          <div class="wb-editor-controls">
-            <select class="select" id="prop-reason" aria-label="修改类型">
-              ${REASON_CATEGORIES.map((rc) => `<option value="${esc(rc)}">${esc(rc)}</option>`).join('')}
-            </select>
-            <input type="text" class="input" id="prop-note" placeholder="${isFirstTrans ? '首译说明或术语备注（选填）' : '修改依据（大幅改动建议 ≥ 8 字）'}" />
-          </div>
-
-          ${
-            !state.user.agreed_license
-              ? `<label class="wb-license">
-                  <input type="checkbox" id="prop-license" />
-                  <span>同意 <strong>CC BY-SA 4.0</strong> 开放共享协议</span>
-                </label>`
-              : ''
-          }
-
-          <div class="wb-editor-foot">
-            <span class="wb-kbd-hint"><kbd>⌘</kbd><kbd>↵</kbd> 提交 · <kbd>⌥</kbd><kbd>↓</kbd> 下一段 · <kbd>Esc</kbd> 退出</span>
-            <div class="flex-row" style="gap:6px">
-              <button type="button" class="btn btn-sm btn-quiet" id="prop-cancel-btn">取消</button>
-              <button type="button" class="btn btn-primary btn-sm" id="prop-submit-btn">${isFirstTrans ? '提交首译' : '提交修订'}${autoAdvance ? ' · 下一段' : ''}</button>
-            </div>
-          </div>
+        ${state.user.is_throttled ? `<div class="alert alert-danger text-sm mb-8">当前账号处于风控限流期，提交将进入编辑待审队列。</div>` : ''}
+        <textarea class="wb-seamless-textarea" id="prop-text" spellcheck="false" rows="1" placeholder="${isFirstTrans ? '对照左侧原文，直接在此撰写译文…' : '直接在此修改译文…'}">${esc(initialText)}</textarea>
+        <div class="wb-seamless-bar">
+          <span class="wb-seamless-status" id="prop-status-hint">${isDirty ? `已暂存修改 · ${countChars(initialText)} 字` : `${countChars(initialText)} 字 · 修改后点右上角统一提交`}</span>
+          <span class="wb-seamless-tools">
+            <button type="button" class="wb-micro-link" id="prop-add-note" title="在当前光标或选中词句位置编写译注">编写译注</button>
+            ${hasAi ? `<button type="button" class="wb-micro-link" id="prop-insert-ai" title="填入 AI 初译草稿">填入 AI</button>` : ''}
+            <button type="button" class="wb-micro-link" id="prop-reset" style="${isDirty ? '' : 'display:none'}" title="撤销本段修改">还原</button>
+            <button type="button" class="wb-micro-link" data-open-diff="${p.id}">上传难点</button>
+            <button type="button" class="wb-micro-link" data-open-drawer="${p.id}" data-drawer-tab="proposals">讨论与历史${pendingCount ? ` (${pendingCount})` : ''}</button>
+            <button type="button" class="wb-micro-link" id="wb-exit-edit" title="结束当前段编辑 (Esc)">完成</button>
+          </span>
         </div>
+        <div id="prop-live-check"></div>
       `;
     }
 
     return `
-      <div class="wb-inline-head">
-        <div class="wb-inline-meta">
-          <span class="wb-para-tag">§${p.para_index}${p.anchor ? ' · ' + esc(p.anchor) : ''}</span>
-          ${statusBadge(p.status)}
-          <span class="wb-ver-tag">v${p.current_version}</span>
-        </div>
-        <div class="wb-inline-tools">
-          <button type="button" class="wb-action-btn" data-open-diff="${p.id}" title="将本段疑难处上传至难点征集广场">上传难点</button>
-          <button type="button" class="wb-action-btn ${pendingCount ? 'has-badge' : ''}" data-open-drawer="${p.id}" data-drawer-tab="proposals" title="查看社区修订建议与审核">
-            修订${pendingCount ? `<span class="wb-action-count">${pendingCount}</span>` : ''}
-          </button>
-          <button type="button" class="wb-action-btn" data-open-drawer="${p.id}" data-drawer-tab="notes" title="查看典故译注与段落批注">
-            批注${notesCount ? `<span class="wb-action-count muted">${notesCount}</span>` : ''}
-          </button>
-          <button type="button" class="wb-action-btn" data-open-drawer="${p.id}" data-drawer-tab="history" title="查看版本历史与 AI 对比">
-            历史${versions.length ? `<span class="wb-action-count muted">${versions.length}</span>` : ''}
-          </button>
-          <button type="button" class="wb-action-btn" data-open-drawer="${p.id}" data-drawer-tab="status" title="切换审校状态或提交勘误">
-            状态${errata.length ? `<span class="wb-action-count">${errata.length}</span>` : ''}
-          </button>
-          <button type="button" class="wb-action-btn icon-only" id="wb-exit-edit" title="退出编辑 (Esc)" aria-label="退出编辑">✕</button>
-        </div>
-      </div>
-
+      ${bodyHtml}
       ${
         glossaryWarnings.length
-          ? `<div class="alert alert-warn text-sm">
+          ? `<div class="alert alert-warn text-sm mt-8">
               <strong>术语提醒：</strong>未检出 ${glossaryWarnings.map((w) => `<strong>${esc(w.standard_translation)}</strong>（${esc(w.original_term)}）`).join('、')}
             </div>`
           : ''
       }
-
-      ${bodyHtml}
       ${renderNoteComposerHtml(p)}
-
-      ${
-        pendingCount > 0
-          ? `<div class="wb-inline-pending-strip">
-              <span>本段有 <strong>${pendingCount}</strong> 条社区修订建议待处理</span>
-              <button type="button" class="wb-action-btn primary-tint" data-open-drawer="${p.id}" data-drawer-tab="proposals">查看与审核 →</button>
-            </div>`
-          : ''
-      }
     `;
   }
 
@@ -682,23 +687,25 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     const glossary = chapterData.glossary || [];
     const isEditing = p.id === editingParaId;
     const isNoteActive = (noteComposer && noteComposer.paraId === p.id) || notePickingParaId === p.id;
-    const hasTrans = String(p.current_translation || '').trim().length > 0;
-    const hasDraft = !isEditing && canContribute() && readDraft(p.id);
+    const staged = pendingEdits.get(p.id);
+    const displayText = staged ? staged.text : p.current_translation || '';
+    const hasTrans = String(displayText).trim().length > 0;
+    const hasPending = Boolean(staged);
     const pendingOffset = noteComposer && noteComposer.paraId === p.id ? noteComposer.anchorOffset : null;
     const transHtml = !hasTrans
       ? `<span class="wb-untranslated-hint">暂未翻译 · 点击撰写首版译文</span>`
-      : showAiCompare && p.ai_draft && p.current_translation !== p.ai_draft
-        ? `<span class="diff-del">${esc(p.ai_draft)}</span><br><span class="diff-ins">${esc(p.current_translation)}</span>`
-        : renderTranslationWithAnnotations(p.current_translation, glossary, p.annotations || [], p.id, { pendingOffset });
+      : showAiCompare && p.ai_draft && displayText !== p.ai_draft
+        ? `<span class="diff-del">${esc(p.ai_draft)}</span><br><span class="diff-ins">${esc(displayText)}</span>`
+        : renderTranslationWithAnnotations(displayText, glossary, p.annotations || [], p.id, { pendingOffset });
     const discussCount = (p.pending_proposals || 0) + (p.comment_count || 0);
     const noteCount = (p.annotations || []).length;
 
     return `
-      <article class="wb-row st-${esc(p.status)} ${isEditing ? 'editing' : ''} ${isNoteActive ? 'is-annotating' : ''} ${p.id === focusedParaId ? 'is-focused' : ''} ${hasTrans ? '' : 'is-empty'}" id="wb-row-${p.id}" data-para-id="${p.id}">
+      <article class="wb-row st-${esc(p.status)} ${isEditing ? 'editing' : ''} ${hasPending ? 'has-pending' : ''} ${isNoteActive ? 'is-annotating' : ''} ${p.id === focusedParaId ? 'is-focused' : ''} ${hasTrans ? '' : 'is-empty'}" id="wb-row-${p.id}" data-para-id="${p.id}">
         <div class="wb-gutter" data-enter-edit="${p.id}" title="第 ${p.para_index} 段 · ${esc(p.status)} · v${p.current_version}">
           <span class="wb-gutter-num"><span class="status-dot dot-${esc(p.status)}"></span>${p.para_index}</span>
           ${p.anchor ? `<span class="wb-gutter-anchor">${esc(p.anchor)}</span>` : ''}
-          ${hasDraft ? `<span class="wb-gutter-flag draft">草稿</span>` : ''}
+          ${hasPending ? `<span class="wb-gutter-flag pending">待提交</span>` : ''}
           ${p.pending_proposals > 0 ? `<span class="wb-gutter-flag">${p.pending_proposals} 议</span>` : ''}
           ${p.risk_proposals > 0 && isEditor() ? `<span class="wb-gutter-flag danger">风控</span>` : ''}
         </div>
@@ -712,7 +719,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
               : `<div class="wb-trans-view" data-trans-para="${p.id}" data-enter-edit="${p.id}">${transHtml}</div>
                  ${renderNoteComposerHtml(p)}
                  <div class="wb-hover-actions">
-                   <button type="button" class="wb-action-btn primary-tint" data-enter-edit="${p.id}">${hasTrans ? '修改' : '撰写译文'}</button>
+                   ${hasPending ? `<button type="button" class="wb-action-btn" data-discard-pending="${p.id}">还原</button>` : ''}
                    ${
                      hasTrans
                        ? `<button type="button" class="wb-action-btn ${isNoteActive ? 'primary-tint' : ''}" data-start-note="${p.id}">编写译注${noteCount ? `<span class="wb-action-count muted">${noteCount}</span>` : ''}</button>`
@@ -1153,6 +1160,12 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         loadChapter();
         return;
       }
+      if (el.dataset.discardPending) {
+        ev.stopPropagation();
+        discardPendingEdit(Number(el.dataset.discardPending));
+        toast('已还原该段修改');
+        return;
+      }
       if (el.id === 'wb-exit-edit' || el.id === 'prop-cancel-btn') {
         exitInlineEdit();
         return;
@@ -1208,6 +1221,12 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
           openNoteComposerAt(pid, safeOff, '');
           return;
         }
+        // Seamless direct-in-place click-to-edit right at the clicked character offset!
+        if (String(window.getSelection?.() || '').trim()) return;
+        const clickOff = getCaretOffsetFromPoint(el, ev.clientX, ev.clientY);
+        setFocused(pid, false);
+        if (pid !== editingParaId) enterInlineEdit(pid, clickOff >= 0 ? clickOff : null);
+        return;
       }
       if (el.dataset.enterEdit) {
         // Don't hijack text selection (e.g. copying a phrase from the original)
@@ -1223,41 +1242,57 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
           return;
         }
         setFocused(pid, false);
-        if (pid !== editingParaId) enterInlineEdit(pid);
+        if (pid !== editingParaId) enterInlineEdit(pid, null);
       }
     });
   }
 
-  async function enterInlineEdit(paraId) {
+  async function enterInlineEdit(paraId, initialCaret = null) {
     const prev = editingParaId;
     editingParaId = paraId;
+    editingInitialCaret = initialCaret;
     editingDetail = detailCache.get(paraId) || null;
     if (prev && prev !== paraId) patchRow(prev);
+    // Render seamless in-place textarea immediately with ZERO loading flash!
     patchRow(paraId);
-    if (editingDetail) focusEditor();
-    try {
-      const detail = await fetchParaDetail(paraId, true);
-      if (editingParaId !== paraId) return;
-      const ta = document.getElementById('prop-text');
-      const hadFocus = ta && document.activeElement === ta;
-      const typed = ta ? ta.value : null;
-      editingDetail = detail;
-      patchRow(paraId);
-      const ta2 = document.getElementById('prop-text');
-      if (ta2 && typed !== null && typed !== ta2.value && hadFocus) ta2.value = typed;
-      focusEditor();
-    } catch (err) {
-      toast(err.message, 'error');
+    focusEditor(initialCaret);
+
+    // Quietly fetch detail in background only to populate glossary warnings / pending count if not cached
+    if (!editingDetail) {
+      try {
+        const detail = await fetchParaDetail(paraId, true);
+        if (editingParaId !== paraId) return;
+        editingDetail = detail;
+        // Update glossary warnings / drawer link count without disrupting the active textarea focus
+        const warnCount = detail?.glossaryWarnings?.length || 0;
+        const pendCnt = (detail?.proposals || []).filter((x) => x.status === 'pending_discussion' || x.status === 'risk_hold').length;
+        const drawerBtn = document.querySelector(`#wb-row-${paraId} [data-open-drawer="${paraId}"]`);
+        if (drawerBtn && pendCnt > 0) drawerBtn.textContent = `讨论与历史 (${pendCnt})`;
+        if (warnCount > 0) {
+          const liveBox = document.getElementById('prop-live-check');
+          if (liveBox && !liveBox.querySelector('.alert-warn')) {
+            liveBox.insertAdjacentHTML(
+              'beforeend',
+              `<div class="alert alert-warn text-sm mt-8"><strong>术语提醒：</strong>未检出 ${detail.glossaryWarnings
+                .map((w) => `<strong>${esc(w.standard_translation)}</strong>（${esc(w.original_term)}）`)
+                .join('、')}</div>`
+            );
+          }
+        }
+      } catch {
+        // ignore background detail fetch failure
+      }
     }
   }
 
-  function focusEditor() {
+  function focusEditor(caretPos = null) {
     const ta = document.getElementById('prop-text');
     if (!ta) return;
     autoSizeTextarea(ta);
     if (document.activeElement !== ta) {
       ta.focus({ preventScroll: true });
-      ta.setSelectionRange(ta.value.length, ta.value.length);
+      const pos = Number.isInteger(caretPos) && caretPos >= 0 ? Math.min(ta.value.length, caretPos) : ta.value.length;
+      ta.setSelectionRange(pos, pos);
     }
   }
 
@@ -1265,6 +1300,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     const prev = editingParaId;
     editingParaId = null;
     editingDetail = null;
+    editingInitialCaret = null;
     if (prev) {
       patchRow(prev);
       setFocused(prev, false);
@@ -1272,155 +1308,81 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
   }
 
   function bindInlineEditorEvents() {
-    const p = editingDetail?.paragraph ? { ...findPara(editingParaId), ...editingDetail.paragraph } : null;
+    const p = findPara(editingParaId);
     if (!p) return;
 
-    const actBtn = document.getElementById('wb-activate-chapter-btn');
-    if (actBtn) {
-      actBtn.onclick = async () => {
-        actBtn.disabled = true;
-        actBtn.textContent = '正在同步章节至云端数据库…';
-        try {
-          const res = await syncChapterShardToCloud(p.book_id, p.chapter_id, p.book_slug, p.chapter_index);
-          toast(`已激活本章云端校译（同步 ${res.count} 段）`, 'success');
-          if (res.chapterId && Number(res.chapterId) !== Number(chapterId)) {
-            location.hash = `#/workbench/${encodeURIComponent(p.book_slug)}/${res.chapterId}`;
-            return;
-          }
-          editingParaId = null;
-          editingDetail = null;
-          await loadChapter();
-        } catch (err) {
-          toast(err.message, 'error');
-          actBtn.disabled = false;
-          actBtn.textContent = '激活本章云端校译';
-        }
-      };
-    }
-
     const textEl = document.getElementById('prop-text');
-    const reasonSel = document.getElementById('prop-reason');
-    const noteEl = document.getElementById('prop-note');
+    const statusHint = document.getElementById('prop-status-hint');
     const liveBox = document.getElementById('prop-live-check');
-    const submitBtn = document.getElementById('prop-submit-btn');
-    const countEl = document.getElementById('prop-count');
+    const resetBtn = document.getElementById('prop-reset');
 
     if (!textEl) return;
     autoSizeTextarea(textEl);
 
     const baseText = p.current_translation || '';
-    let selectedReason = reasonSel ? reasonSel.value : REASON_CATEGORIES[0];
     let checkTimer;
-    let draftTimer;
 
-    const syncCount = () => {
-      if (countEl) countEl.textContent = `${countChars(textEl.value)} 字 · 原文 ${countWords(p.original_text)} 词`;
+    const syncStatusLine = () => {
+      const dirty = textEl.value !== baseText;
+      if (statusHint) {
+        statusHint.textContent = dirty
+          ? `已暂存修改 · ${countChars(textEl.value)} 字 · 点击右上角统一提交`
+          : `${countChars(textEl.value)} 字 · 修改后点右上角统一提交`;
+        statusHint.classList.toggle('is-dirty', dirty);
+      }
+      if (resetBtn) resetBtn.style.display = dirty ? '' : 'none';
+      const row = document.getElementById(`wb-row-${p.id}`);
+      if (row) row.classList.toggle('has-pending', dirty);
     };
-    syncCount();
+    syncStatusLine();
 
     const runLiveCheck = () => {
       clearTimeout(checkTimer);
       checkTimer = setTimeout(async () => {
         const val = textEl.value.trim();
         if (!val || val === baseText.trim()) {
-          liveBox.innerHTML = '';
+          if (liveBox) liveBox.innerHTML = '';
           return;
         }
         try {
           const chk = await api(`/api/paragraphs/${p.id}/check-glossary`, {
             method: 'POST',
-            body: { proposed_text: val, reason_category: selectedReason, reason_note: noteEl?.value || '' },
+            body: { proposed_text: val, reason_category: REASON_CATEGORIES[0], reason_note: '' },
           });
-          if (!document.body.contains(liveBox)) return;
-          let html = `<div class="diff-box wb-live-diff">${renderDiffHtml(chk.diff)}</div>`;
+          if (!liveBox || !document.body.contains(liveBox)) return;
           if (chk.warnings?.length) {
-            html += `<div class="alert alert-warn text-sm">术语提醒：建议保留 ${chk.warnings.map((w) => `<strong>${esc(w.standard_translation)}</strong>`).join('、')}</div>`;
+            liveBox.innerHTML = `<div class="alert alert-warn text-sm mt-8">术语提醒：建议保留 ${chk.warnings
+              .map((w) => `<strong>${esc(w.standard_translation)}</strong>`)
+              .join('、')}</div>`;
+          } else {
+            liveBox.innerHTML = '';
           }
-          if (chk.risk?.isRiskHold) {
-            html += `<div class="alert alert-danger text-sm">${esc(chk.risk.riskReason)}</div>`;
-          }
-          liveBox.innerHTML = html;
         } catch {
           // ignore
         }
-      }, 350);
+      }, 450);
     };
 
     const onTextChanged = () => {
       autoSizeTextarea(textEl);
-      syncCount();
-      clearTimeout(draftTimer);
-      draftTimer = setTimeout(() => writeDraft(p.id, textEl.value, baseText), 400);
+      setPendingEdit(p, textEl.value);
+      syncStatusLine();
       runLiveCheck();
-    };
-
-    const submitProposal = async () => {
-      const licenseBox = document.getElementById('prop-license');
-      const agreedLicense = state.user.agreed_license || Boolean(licenseBox?.checked);
-      if (!agreedLicense) {
-        toast('请先勾选同意 CC BY-SA 4.0 开放共享协议', 'error');
-        licenseBox?.focus();
-        return;
-      }
-      if (!textEl.value.trim()) {
-        toast('译文不能为空', 'error');
-        return;
-      }
-      if (textEl.value.trim() === baseText.trim()) {
-        toast('译文未作修改');
-        return;
-      }
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.textContent = '提交中…';
-      }
-      try {
-        const res = await api(`/api/paragraphs/${p.id}/proposals`, {
-          method: 'POST',
-          body: {
-            proposed_text: textEl.value,
-            reason_category: selectedReason,
-            reason_note: noteEl?.value || '',
-            agreed_license: agreedLicense,
-          },
-        });
-        clearTimeout(draftTimer);
-        clearDraft(p.id);
-        if (!state.user.agreed_license) state.user.agreed_license = true;
-        toast(res.message, res.status === 'risk_hold' ? 'error' : 'success');
-        editingParaId = null;
-        editingDetail = null;
-        await loadChapter();
-        if (autoAdvance) await editAdjacent(1, p.id);
-        else setFocused(p.id, false);
-      } catch (err) {
-        toast(err.message, 'error');
-        if (submitBtn) {
-          submitBtn.disabled = false;
-          submitBtn.textContent = '重新提交';
-        }
-      }
     };
 
     textEl.addEventListener('input', onTextChanged);
     textEl.addEventListener('keydown', (ev) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
         ev.preventDefault();
-        submitProposal();
+        setPendingEdit(p, textEl.value);
+        if (pendingEdits.size > 0) openBatchSubmitModal();
+        else toast('当前暂无待提交的修改');
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
-        writeDraft(p.id, textEl.value, baseText);
+        setPendingEdit(p, textEl.value);
         exitInlineEdit();
       }
     });
-    if (reasonSel) {
-      reasonSel.onchange = () => {
-        selectedReason = reasonSel.value;
-        runLiveCheck();
-      };
-    }
-    noteEl?.addEventListener('input', runLiveCheck);
-    if (submitBtn) submitBtn.onclick = submitProposal;
 
     const insertAi = document.getElementById('prop-insert-ai');
     if (insertAi) {
@@ -1440,7 +1402,6 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         openNoteComposerAt(p.id, anchorOff, selPhrase);
       };
     }
-    const resetBtn = document.getElementById('prop-reset');
     if (resetBtn) {
       resetBtn.onclick = () => {
         textEl.value = baseText;
@@ -1448,17 +1409,201 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         textEl.focus();
       };
     }
-    const discardBtn = document.getElementById('prop-discard-draft');
-    if (discardBtn) {
-      discardBtn.onclick = () => {
-        clearDraft(p.id);
-        textEl.value = baseText;
-        document.getElementById('wb-draft-note')?.remove();
-        onTextChanged();
-        textEl.focus();
-      };
+  }
+
+  function openBatchSubmitModal() {
+    // Flush any active textarea first
+    if (editingParaId) {
+      const ta = document.getElementById('prop-text');
+      const p = findPara(editingParaId);
+      if (ta && p) setPendingEdit(p, ta.value);
     }
-    if (textEl.value !== baseText) runLiveCheck();
+    const items = [...pendingEdits.values()].sort((a, b) => a.para_index - b.para_index);
+    if (!items.length) {
+      toast('当前没有待提交的修改');
+      return;
+    }
+    if (!canContribute()) {
+      toast('请先登录后再统一提交修改', 'error');
+      if (typeof state.openAccountModal === 'function') state.openAccountModal('login');
+      return;
+    }
+
+    const selectedIds = new Set(items.map((it) => it.paraId));
+
+    const close = openModal(
+      `提交本次修改 · 共 ${items.length} 处`,
+      `
+        <div class="wb-batch-intro text-sm text-muted mb-12">
+          《${esc(chapterData.book.title)}》 · 第 ${chapterData.chapter.chapter_index} 章《${esc(chapterData.chapter.title)}》
+        </div>
+
+        <div class="wb-batch-list" id="wb-batch-list">
+          ${items
+            .map((it) => {
+              const diff = computeLocalDiff(it.baseText, it.text);
+              return `
+              <div class="wb-batch-item" data-batch-row="${it.paraId}">
+                <div class="flex-between mb-8">
+                  <label class="flex-row" style="gap:8px;cursor:pointer">
+                    <input type="checkbox" class="wb-batch-chk" data-batch-id="${it.paraId}" checked />
+                    <span class="wb-para-tag">§${it.para_index}${it.anchor ? ' · ' + esc(it.anchor) : ''}</span>
+                    <span class="text-sm text-muted">${!it.baseText.trim() ? '首译' : '修订'}</span>
+                  </label>
+                  <button type="button" class="wb-micro-link" data-batch-discard="${it.paraId}">撤销此段</button>
+                </div>
+                <div class="diff-box" style="background:var(--bg);font-size:13.5px">${renderDiffHtml(diff)}</div>
+              </div>`;
+            })
+            .join('')}
+        </div>
+
+        <div class="wb-batch-controls mt-12">
+          <div class="flex-row mb-8" style="gap:8px;flex-wrap:wrap">
+            <select class="select" id="batch-reason" style="min-width:150px">
+              ${REASON_CATEGORIES.map((rc) => `<option value="${esc(rc)}">${esc(rc)}</option>`).join('')}
+            </select>
+            <input type="text" class="input" id="batch-note" style="flex:1;min-width:200px" placeholder="本次统一修改说明（选填；大幅改动建议 ≥ 8 字）" />
+          </div>
+
+          ${
+            isEditor()
+              ? `<label class="wb-batch-opt mb-8">
+                  <input type="checkbox" id="batch-auto-approve" checked />
+                  <span>审校编辑权限：提交后<strong>直接采纳合入正式译文</strong>（取消勾选则作为讨论建议）</span>
+                </label>`
+              : ''
+          }
+
+          ${
+            !state.user.agreed_license
+              ? `<label class="wb-batch-opt mb-8">
+                  <input type="checkbox" id="batch-license" />
+                  <span>同意 <strong>CC BY-SA 4.0 开放共享协议</strong></span>
+                </label>`
+              : ''
+          }
+
+          <div class="flex-between mt-12">
+            <span class="text-sm text-muted" id="batch-progress-text">已选 ${selectedIds.size} / ${items.length} 处修改</span>
+            <div class="flex-row" style="gap:8px">
+              <button type="button" class="btn btn-sm" id="batch-cancel-btn">继续编辑</button>
+              <button type="button" class="btn btn-primary btn-sm" id="batch-confirm-btn">确认提交（${selectedIds.size}）</button>
+            </div>
+          </div>
+        </div>
+      `,
+      { modalClass: 'modal-lg' }
+    );
+
+    const confirmBtn = document.getElementById('batch-confirm-btn');
+    const progText = document.getElementById('batch-progress-text');
+    const syncSelectedCount = () => {
+      const n = selectedIds.size;
+      if (progText) progText.textContent = `已选 ${n} / ${pendingEdits.size} 处修改`;
+      if (confirmBtn) {
+        confirmBtn.disabled = n === 0;
+        confirmBtn.textContent = `确认提交（${n}）`;
+      }
+    };
+
+    document.getElementById('batch-cancel-btn').onclick = close;
+    document.querySelectorAll('.wb-batch-chk').forEach((chk) => {
+      chk.onchange = () => {
+        const pid = Number(chk.dataset.batchId);
+        if (chk.checked) selectedIds.add(pid);
+        else selectedIds.delete(pid);
+        syncSelectedCount();
+      };
+    });
+    document.querySelectorAll('[data-batch-discard]').forEach((btn) => {
+      btn.onclick = () => {
+        const pid = Number(btn.dataset.batchDiscard);
+        selectedIds.delete(pid);
+        discardPendingEdit(pid);
+        document.querySelector(`[data-batch-row="${pid}"]`)?.remove();
+        if (pendingEdits.size === 0) {
+          close();
+          toast('已撤销全部暂存修改');
+          return;
+        }
+        syncSelectedCount();
+      };
+    });
+
+    confirmBtn.onclick = async () => {
+      const licenseBox = document.getElementById('batch-license');
+      const agreedLicense = state.user.agreed_license || Boolean(licenseBox?.checked);
+      if (!agreedLicense) {
+        toast('请先勾选同意 CC BY-SA 4.0 开放共享协议', 'error');
+        licenseBox?.focus();
+        return;
+      }
+      const reasonCategory = document.getElementById('batch-reason')?.value || REASON_CATEGORIES[0];
+      const reasonNote = document.getElementById('batch-note')?.value?.trim() || '';
+      const autoApprove = Boolean(document.getElementById('batch-auto-approve')?.checked && isEditor());
+
+      const toSubmit = items.filter((it) => selectedIds.has(it.paraId) && pendingEdits.has(it.paraId));
+      if (!toSubmit.length) return;
+
+      confirmBtn.disabled = true;
+      let okCount = 0;
+      let riskCount = 0;
+      const errors = [];
+
+      for (let i = 0; i < toSubmit.length; i++) {
+        const it = toSubmit[i];
+        confirmBtn.textContent = `正在提交 ${i + 1}/${toSubmit.length}…`;
+        if (progText) progText.textContent = `正在提交第 §${it.para_index} 段（${i + 1}/${toSubmit.length}）…`;
+        try {
+          if (!String(it.text || '').trim()) {
+            throw new Error(`§${it.para_index} 译文不能为空`);
+          }
+          const res = await api(`/api/paragraphs/${it.paraId}/proposals`, {
+            method: 'POST',
+            body: {
+              proposed_text: it.text,
+              reason_category: reasonCategory,
+              reason_note: reasonNote,
+              agreed_license: agreedLicense,
+            },
+          });
+          if (!state.user.agreed_license) state.user.agreed_license = true;
+          if (res.status === 'risk_hold') riskCount++;
+          if (autoApprove && res.id) {
+            await api(`/api/proposals/${res.id}/review`, {
+              method: 'POST',
+              body: {
+                decision: 'approve',
+                next_status: '已初校',
+                review_note: reasonNote || '编辑统一校译直接合入',
+              },
+            });
+          }
+          pendingEdits.delete(it.paraId);
+          clearDraft(it.paraId);
+          okCount++;
+        } catch (err) {
+          errors.push(`§${it.para_index}：${err.message}`);
+        }
+      }
+
+      editingParaId = null;
+      editingDetail = null;
+      syncSubmitButton();
+      close();
+      await loadChapter();
+
+      if (errors.length) {
+        toast(`已提交 ${okCount} 处，${errors.length} 处失败（${errors[0]}）`, 'error');
+      } else if (autoApprove) {
+        toast(`已成功提交并合入 ${okCount} 处修改！`, 'success');
+      } else if (riskCount > 0) {
+        toast(`已提交 ${okCount} 处修改（其中 ${riskCount} 处因改幅较大进入风控待审）`, 'success');
+      } else {
+        toast(`已统一提交 ${okCount} 处修改！`, 'success');
+      }
+    };
   }
 
   // Global keyboard shortcuts while the workbench is mounted

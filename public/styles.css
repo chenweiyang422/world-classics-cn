@@ -5218,3 +5218,160 @@ body.is-gallery .shelf-tier-meta { color: rgba(243, 238, 228, 0.42); }
   font-size: 14px;
   line-height: 1;
 }
+
+/* ============================================================
+   Seamless In-Place Editing (No Box-in-Box) & Unified Top-Right Submit
+   ============================================================ */
+.wb-seamless-textarea {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: var(--wb-font-size, 18px);
+  line-height: 2;
+  letter-spacing: 0.015em;
+  resize: none;
+  outline: none;
+  overflow-y: hidden;
+  caret-color: var(--accent);
+}
+
+.wb-seamless-textarea::placeholder {
+  color: var(--ink-faint);
+}
+
+.wb-seamless-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--hairline);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-faint);
+}
+
+.wb-seamless-status {
+  color: var(--ink-faint);
+}
+
+.wb-seamless-status.is-dirty {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.wb-seamless-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.wb-micro-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  color: var(--ink-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.14s;
+}
+
+.wb-micro-link:hover {
+  color: var(--accent);
+}
+
+.wb-row.has-pending::before {
+  background: color-mix(in srgb, var(--accent) 72%, transparent);
+}
+
+.wb-gutter-flag.pending {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.wb-submit-batch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink-faint);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: default;
+  white-space: nowrap;
+  transition: all 0.16s ease;
+}
+
+.wb-submit-batch-btn.has-changes {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #FAF7F2;
+  cursor: pointer;
+  box-shadow: 0 6px 16px -8px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.wb-submit-batch-btn.has-changes:hover {
+  filter: brightness(1.06);
+  transform: translateY(-0.5px);
+}
+
+.wb-submit-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.wb-batch-list {
+  max-height: 46vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 4px;
+}
+
+.wb-batch-item {
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.wb-batch-opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.wb-batch-opt input {
+  accent-color: var(--accent);
+}

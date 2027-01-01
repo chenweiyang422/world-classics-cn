@@ -95,6 +95,66 @@ export function renderDiffHtml(diffObj) {
     .join('');
 }
 
+export function computeLocalDiff(oldText = '', newText = '') {
+  const aStr = String(oldText || '');
+  const bStr = String(newText || '');
+  if (aStr === bStr) {
+    return { segments: aStr ? [{ type: 'equal', text: aStr }] : [], addedChars: 0, removedChars: 0, changeRatio: 0 };
+  }
+  const tok = (t) => t.match(/[A-Za-z0-9_\u0370-\u03ff\u1f00-\u1fff]+|\s+|./gu) || [];
+  let a = tok(aStr);
+  let b = tok(bStr);
+  if (a.length * b.length > 100000) {
+    a = aStr.split(/(?<=[。？！；，,.!?;:\n])/u).filter(Boolean);
+    b = bStr.split(/(?<=[。？！；，,.!?;:\n])/u).filter(Boolean);
+  }
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const ma = a.slice(p, a.length - s);
+  const mb = b.slice(p, b.length - s);
+  const dp = Array.from({ length: ma.length + 1 }, () => new Uint16Array(mb.length + 1));
+  for (let i = ma.length - 1; i >= 0; i--) {
+    for (let j = mb.length - 1; j >= 0; j--) {
+      dp[i][j] = ma[i] === mb[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const raw = [];
+  if (p > 0) raw.push({ type: 'equal', text: a.slice(0, p).join('') });
+  let i = 0;
+  let j = 0;
+  while (i < ma.length && j < mb.length) {
+    if (ma[i] === mb[j]) {
+      raw.push({ type: 'equal', text: ma[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      raw.push({ type: 'del', text: ma[i++] });
+    } else {
+      raw.push({ type: 'ins', text: mb[j++] });
+    }
+  }
+  while (i < ma.length) raw.push({ type: 'del', text: ma[i++] });
+  while (j < mb.length) raw.push({ type: 'ins', text: mb[j++] });
+  if (s > 0) raw.push({ type: 'equal', text: a.slice(a.length - s).join('') });
+
+  const segments = [];
+  let addedChars = 0;
+  let removedChars = 0;
+  for (const seg of raw) {
+    if (!seg.text) continue;
+    if (seg.type === 'ins') addedChars += seg.text.length;
+    if (seg.type === 'del') removedChars += seg.text.length;
+    const last = segments[segments.length - 1];
+    if (last && last.type === seg.type) last.text += seg.text;
+    else segments.push({ ...seg });
+  }
+  const baseLen = Math.max(1, aStr.length, bStr.length);
+  const changeRatio = Math.min(1, Number(((addedChars + removedChars) / (baseLen * 1.4)).toFixed(3)));
+  return { segments, addedChars, removedChars, changeRatio };
+}
+
 export function formatTime(iso) {
   if (!iso) return '';
   return String(iso).replace('T', ' ').slice(0, 16);
