@@ -239,6 +239,7 @@ function openBookSpread(bookSummary, { coverRect = null, getCoverRect = null, on
         <div class="flex-row mb-8" style="gap:6px">
           ${bookStatusBadge(book)}
           <span class="badge badge-neutral">${esc(book.language)}</span>
+          ${book.restricted_to_user_id ? `<span class="badge badge-neutral" title="仅对你的账号展示，其他访客与账号不可见">仅自己可见</span>` : ''}
         </div>
 
         <h2 class="book-colophon-title"><span class="book-reveal-ln"><span>${esc(book.title)}</span></span></h2>

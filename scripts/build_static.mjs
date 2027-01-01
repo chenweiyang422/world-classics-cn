@@ -54,25 +54,64 @@ if (decodeJwtRole(supabaseAnonKey) === 'service_role') {
 fs.rmSync(DIST_DIR, { recursive: true, force: true });
 fs.cpSync(PUBLIC_DIR, DIST_DIR, { recursive: true });
 
+// Load optional private-book encryption keys (gitignored; keys live behind Supabase RLS).
+// Any slug listed here is stripped from public manifest.json & plaintext shards, and emitted
+// strictly as AES-256-GCM ciphertext under dist/corpus/_v/<vault_id>/*.enc.
+const privateKeysPath = path.join(ROOT, '.private_vault_keys.json');
+const privateVaultKeys = fs.existsSync(privateKeysPath)
+  ? JSON.parse(fs.readFileSync(privateKeysPath, 'utf-8'))
+  : {};
+
+function encryptJsonAesGcm(obj, keyB64) {
+  const key = Buffer.from(keyB64, 'base64');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = Buffer.from(JSON.stringify(obj), 'utf-8');
+  const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  // Web Crypto API AES-GCM expects ciphertext || 16-byte auth tag concatenated
+  return JSON.stringify({
+    iv: iv.toString('base64'),
+    data: Buffer.concat([enc, tag]).toString('base64'),
+  });
+}
+
 // Split every corpus shard into a tiny per-book meta.json + one file per chapter so the reader and
 // workbench only download the chapter being viewed (the largest shard is ~11 MB; a chapter is ~100 KB).
-// Full shards are kept for the admin "sync corpus to cloud" tools.
+// Full shards are kept for the admin "sync corpus to cloud" tools (except private encrypted books).
 const corpusDir = path.join(DIST_DIR, 'corpus');
 let splitBooks = 0;
 let splitChapters = 0;
+let encryptedBooks = 0;
 if (fs.existsSync(corpusDir)) {
+  // Strip private books from public manifest.json so unauthenticated users / crawlers see zero trace
+  const manifestPath = path.join(corpusDir, 'manifest.json');
+  if (fs.existsSync(manifestPath) && Object.keys(privateVaultKeys).length > 0) {
+    try {
+      const m = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+      const privSet = new Set(Object.keys(privateVaultKeys));
+      if (Array.isArray(m.books)) {
+        m.books = m.books.filter((b) => !privSet.has(b.slug));
+        fs.writeFileSync(manifestPath, JSON.stringify(m), 'utf-8');
+      } else if (Array.isArray(m)) {
+        fs.writeFileSync(manifestPath, JSON.stringify(m.filter((b) => !privSet.has(b.slug))), 'utf-8');
+      }
+    } catch {
+      // ignore malformed manifest
+    }
+  }
+
   for (const name of fs.readdirSync(corpusDir)) {
     if (!name.endsWith('.json') || name === 'manifest.json') continue;
+    const shardFile = path.join(corpusDir, name);
     let shard;
     try {
-      shard = JSON.parse(fs.readFileSync(path.join(corpusDir, name), 'utf-8'));
+      shard = JSON.parse(fs.readFileSync(shardFile, 'utf-8'));
     } catch {
       continue;
     }
     if (!shard || !Array.isArray(shard.chapters)) continue;
     const slug = shard.slug || name.replace(/\.json$/, '');
-    const outDir = path.join(corpusDir, slug);
-    fs.mkdirSync(outDir, { recursive: true });
     const meta = {
       slug,
       title: shard.title,
@@ -86,6 +125,25 @@ if (fs.existsSync(corpusDir)) {
         para_count: (c.paragraphs || []).length,
       })),
     };
+
+    const vaultCfg = privateVaultKeys[slug];
+    if (vaultCfg && vaultCfg.vault_id && vaultCfg.key_b64) {
+      const vaultDir = path.join(corpusDir, '_v', vaultCfg.vault_id);
+      fs.mkdirSync(vaultDir, { recursive: true });
+      fs.writeFileSync(path.join(vaultDir, 'meta.enc'), encryptJsonAesGcm(meta, vaultCfg.key_b64), 'utf-8');
+      for (const c of shard.chapters) {
+        fs.writeFileSync(path.join(vaultDir, `c${c.chapter_index}.enc`), encryptJsonAesGcm(c, vaultCfg.key_b64), 'utf-8');
+        splitChapters++;
+      }
+      // Delete plaintext full shard from dist/ so no unencrypted copy reaches the CDN
+      fs.rmSync(shardFile, { force: true });
+      encryptedBooks++;
+      splitBooks++;
+      continue;
+    }
+
+    const outDir = path.join(corpusDir, slug);
+    fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(path.join(outDir, 'meta.json'), JSON.stringify(meta), 'utf-8');
     for (const c of shard.chapters) {
       fs.writeFileSync(path.join(outDir, `c${c.chapter_index}.json`), JSON.stringify(c), 'utf-8');

@@ -8,6 +8,7 @@ node_modules/
 .env
 .env.local
 .env.*.local
+.private_vault_keys.json
 
 # Build output & local backups
 dist/
