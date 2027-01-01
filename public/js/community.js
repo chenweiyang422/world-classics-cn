@@ -9,6 +9,7 @@ import {
   toast,
   openDrawer,
   openModal,
+  loadingHtml,
 } from './api.js';
 import { importCorpusToCloud, syncBuiltInCorpusToCloud } from './supabaseAdapter.js';
 
@@ -20,7 +21,7 @@ const canContribute = () => state.user && ['contributor', 'reviewer', 'admin'].i
 // 1. Glossary Manager & Paragraph Occurrence Index (PRD 4.3)
 // ============================================================
 export async function renderGlossary(root, slugParam) {
-  root.innerHTML = `<div class="container"><div class="empty-state">正在加载全书术语表…</div></div>`;
+  root.innerHTML = loadingHtml('正在加载全书术语表…');
   const booksRes = await api('/api/books');
   const books = booksRes.books;
   let currentSlug = slugParam || books[0]?.slug || 'euthyphro-apology-crito';
@@ -124,7 +125,7 @@ export async function renderGlossary(root, slugParam) {
           <div class="flex-between mb-8">
             <div class="flex-row">
               <span class="badge badge-neutral">${esc(t.category)}</span>
-              <span class="badge ${t.is_locked ? 'badge-已定稿' : 'badge-术语待定'}">${t.is_locked ? '🔒 已锁定标准' : '⏳ 待定讨论'}</span>
+              <span class="badge ${t.is_locked ? 'badge-已定稿' : 'badge-术语待定'}">${t.is_locked ? '已锁定标准' : '待定讨论'}</span>
             </div>
             <button class="btn btn-xs" id="gl-drawer-occ-btn">出现段落索引 ↗</button>
           </div>
@@ -434,7 +435,7 @@ export async function renderGlossary(root, slugParam) {
                         <div class="gl-meta-stack">
                           <span class="badge badge-neutral">${esc(t.category)}</span>
                           <span class="gl-lock-state ${t.is_locked ? 'locked' : 'pending'}">
-                            ${t.is_locked ? '🔒 已锁定' : '⏳ 待定'}
+                            ${t.is_locked ? '已锁定' : '待定'}
                           </span>
                         </div>
                       </td>
@@ -555,12 +556,13 @@ export async function renderGlossary(root, slugParam) {
 
   root.innerHTML = `
     <div class="container">
-      <div class="flex-between mb-12">
-        <div>
-          <h1 class="font-serif" style="margin:0;font-size:24px">全书术语对照表（Glossary）</h1>
-          <div class="text-sm text-muted">统一管理人名、地名、历史称谓、哲学概念与重复意象；已锁定标准术语将自动触发审校台一致性提醒。</div>
+      <div class="page-head">
+        <div class="page-head-text">
+          <div class="page-kicker">Glossary · 术语</div>
+          <h1 class="page-title">全书术语对照表</h1>
+          <p class="page-desc">统一管理人名、地名、历史称谓、哲学概念与重复意象；已锁定标准术语将自动触发工作台一致性提醒。</p>
         </div>
-        <div class="flex-row">
+        <div class="page-head-actions">
           <a class="btn btn-sm" href="#/book/${encodeURIComponent(currentBook.slug)}">书目详情</a>
           ${canContribute() ? `<button class="btn btn-sm btn-primary" id="gl-new-btn">+ 新建术语</button>` : ''}
         </div>
@@ -657,7 +659,7 @@ export async function renderGlossary(root, slugParam) {
 // 2. Translation Difficulty Solicitation Plaza (翻译难点公开征集广场)
 // ============================================================
 export async function renderMicroTasks(root, queryParams) {
-  root.innerHTML = `<div class="container"><div class="empty-state">正在加载难点征集广场…</div></div>`;
+  root.innerHTML = loadingHtml('正在加载难点征集广场…');
   const books = (await api('/api/books')).books;
   const DIFF_TYPES = ['疑难句译法', '核心术语', '语体与修辞', '典故考据', '底本异文'];
   const filters = {
@@ -673,21 +675,22 @@ export async function renderMicroTasks(root, queryParams) {
 
     root.innerHTML = `
       <div class="container">
-        <div class="flex-between mb-16">
-          <div>
-            <h1 class="font-serif" style="margin:0;font-size:24px">翻译难点征集广场</h1>
-            <div class="text-sm text-muted">校译过程中遇到疑难句、难译术语或典故考据困难时，可上传至此公开征集社区译法。</div>
+        <div class="page-head">
+          <div class="page-head-text">
+            <div class="page-kicker">Open Questions · 难点</div>
+            <h1 class="page-title">翻译难点征集广场</h1>
+            <p class="page-desc">校译中遇到疑难句、难译术语或典故考据时，上传至此公开征集社区译法。</p>
           </div>
-          <div class="flex-row">
-            <select class="select" id="mt-book" style="padding:6px 10px;font-size:13px">
+          <div class="page-head-actions">
+            <select class="select" id="mt-book">
               <option value="">全部书目</option>
               ${books.map((b) => `<option value="${esc(b.slug)}" ${filters.book === b.slug ? 'selected' : ''}>${esc(b.title)}</option>`).join('')}
             </select>
-            <select class="select" id="mt-type" style="padding:6px 10px;font-size:13px">
+            <select class="select" id="mt-type">
               <option value="">全部类型</option>
               ${DIFF_TYPES.map((v) => `<option value="${v}" ${filters.type === v ? 'selected' : ''}>${v}</option>`).join('')}
             </select>
-            <select class="select" id="mt-status" style="padding:6px 10px;font-size:13px">
+            <select class="select" id="mt-status">
               <option value="">全部状态</option>
               <option value="open" ${filters.status === 'open' ? 'selected' : ''}>征集中</option>
               <option value="completed" ${filters.status === 'completed' ? 'selected' : ''}>已解决</option>
@@ -732,11 +735,11 @@ export async function renderMicroTasks(root, queryParams) {
             : `<div class="panel empty-state" style="padding:72px 24px">
                 <div class="font-serif" style="font-size:19px;color:var(--ink);margin-bottom:8px">当前暂无公开征集中的翻译难点</div>
                 <p class="text-sm text-muted" style="max-width:460px;margin:0 auto 20px">
-                  在校译工作区遇到棘手的原文句式、难定术语或典故考据时，可点击右侧栏的「征集难点」一键上传至此；也可以直接在此发起征集。
+                  在校译工作区遇到棘手的原文句式、难定术语或典故考据时，可点击段落下方的「上传难点」一键上传至此；也可以直接在此发起征集。
                 </p>
                 <div class="flex-row" style="justify-content:center">
                   <button class="btn btn-primary btn-sm" id="mt-empty-new-btn">+ 发起首个难点征集</button>
-                  <a class="btn btn-sm" href="#/">前往书库开始校译</a>
+                  <a class="btn btn-sm" href="#/library">前往书库开始校译</a>
                 </div>
               </div>`
         }
@@ -832,14 +835,17 @@ export async function renderMicroTasks(root, queryParams) {
 // 3. Transparent Contribution & Reputation Board (PRD 4.5)
 // ============================================================
 export async function renderContributors(root) {
-  root.innerHTML = `<div class="container"><div class="empty-state">正在加载贡献者信誉榜…</div></div>`;
+  root.innerHTML = loadingHtml('正在加载贡献者信誉榜…');
   const { users } = await api('/api/leaderboard');
 
   root.innerHTML = `
     <div class="container">
-      <div class="mb-12">
-        <h1 class="font-serif" style="margin:0;font-size:24px">社区贡献与透明信誉体系</h1>
-        <div class="text-sm text-muted">依据「被编辑采纳的修订数」「高质量术语/典故贡献」「勘误采纳数」透明累计信誉积分与书目署名权；纯提交次数不直接等同于贡献度。</div>
+      <div class="page-head">
+        <div class="page-head-text">
+          <div class="page-kicker">Contributors · 贡献</div>
+          <h1 class="page-title">社区贡献与透明信誉体系</h1>
+          <p class="page-desc">依据「被编辑采纳的修订数」「高质量术语/典故贡献」「勘误采纳数」透明累计信誉积分与书目署名权；纯提交次数不直接等同于贡献度。</p>
+        </div>
       </div>
 
       <div class="alert alert-info">
@@ -907,8 +913,11 @@ export async function renderGovernance(root) {
               ? '请点击页面右上角「<strong>访客 · 登录</strong>」，使用已获审校编辑（reviewer）或管理员（admin）授权的账号登录后进入治理台。'
               : '请点击页面右上角账号菜单，一键切换为「<strong>陈墨渊（图书审校/编辑）</strong>」或「<strong>林清河（平台管理员）</strong>」以体验审核队列、防 AI 垃圾风控拦截与全局内容治理功能。'
           }</p>
+          ${state.cloudMode ? `<button type="button" class="btn btn-primary mt-12" id="gov-login-btn">登录 / 注册</button>` : ''}
         </div>
       </div>`;
+    const gl = document.getElementById('gov-login-btn');
+    if (gl) gl.onclick = () => document.getElementById('open-account-btn')?.click();
     return;
   }
 
@@ -920,10 +929,11 @@ export async function renderGovernance(root) {
 
     root.innerHTML = `
       <div class="container">
-        <div class="flex-between mb-12">
-          <div>
-            <h1 class="font-serif" style="margin:0;font-size:24px">${isAdmin() ? '编辑审校与平台治理中心' : '图书审校编辑工作中心'}</h1>
-            <div class="text-sm text-muted">集中审核社区修订建议、处置防 AI 垃圾风控拦截队列、复核定稿勘误工单${isAdmin() ? '、管理书目版权准入与用户角色权限' : ''}。</div>
+        <div class="page-head">
+          <div class="page-head-text">
+            <div class="page-kicker">Governance · 治理</div>
+            <h1 class="page-title">${isAdmin() ? '编辑审校与平台治理中心' : '图书审校编辑工作中心'}</h1>
+            <div class="page-desc">集中审核社区修订建议、处置防 AI 垃圾风控拦截队列、复核定稿勘误工单${isAdmin() ? '、管理书目版权准入与用户角色权限' : ''}。</div>
           </div>
           <span class="badge badge-已初校">${esc(roleLabel(state.user.role))}</span>
         </div>

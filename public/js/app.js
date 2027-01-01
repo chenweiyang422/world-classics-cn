@@ -1,4 +1,4 @@
-import { api, esc, state, roleLabel, toast, openModal } from './api.js';
+import { api, esc, state, roleLabel, toast, openModal, loadingHtml } from './api.js';
 import {
   isCloudMode,
   captureAuthRedirectFromHash,
@@ -8,9 +8,39 @@ import {
   updateMyProfile,
   getGitHubOAuthUrl,
 } from './supabaseAdapter.js';
-import { renderLibrary, renderBookDetail, renderReader } from './library.js';
-import { renderWorkbench } from './workbench.js';
-import { renderGlossary, renderMicroTasks, renderContributors, renderGovernance } from './community.js';
+import { renderLanding, cleanupLanding } from './landing.js';
+
+// Route modules are loaded on demand (and prefetched when the browser is idle) so the first paint
+// only needs the core shell instead of parsing every page's code up front.
+const lazyModules = {
+  library: () => import('./library.js'),
+  workbench: () => import('./workbench.js'),
+  community: () => import('./community.js'),
+};
+const moduleCache = {};
+function loadModule(name) {
+  if (!moduleCache[name]) moduleCache[name] = lazyModules[name]();
+  return moduleCache[name];
+}
+function prefetchModules() {
+  const run = () => Object.keys(lazyModules).forEach((n) => loadModule(n).catch(() => {}));
+  if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 2500 });
+  else setTimeout(run, 1200);
+}
+
+// Keep --topbar-h in sync with the real header height so sticky sub-toolbars (reader / workbench)
+// never slide underneath a wrapped two-row header on narrow screens.
+function observeTopbarHeight() {
+  const bar = document.getElementById('topbar');
+  if (!bar) return;
+  const apply = () => {
+    const h = document.body.classList.contains('is-landing') ? 0 : Math.round(bar.getBoundingClientRect().height);
+    document.documentElement.style.setProperty('--topbar-h', `${h}px`);
+  };
+  if ('ResizeObserver' in window) new ResizeObserver(apply).observe(bar);
+  addEventListener('resize', apply);
+  apply();
+}
 
 let filterPopoverOpen = false;
 
@@ -36,7 +66,7 @@ function renderTopbar(currentRoute) {
       </a>
 
       <nav class="nav-links" aria-label="主导航">
-        <a class="nav-link ${currentRoute === 'library' || currentRoute === 'book' ? 'active' : ''}" href="#/">公共书库</a>
+        <a class="nav-link ${currentRoute === 'library' || currentRoute === 'book' ? 'active' : ''}" href="#/library">公共书库</a>
         <a class="nav-link ${currentRoute === 'tasks' ? 'active' : ''}" href="#/tasks">难点征集</a>
         <a class="nav-link ${currentRoute === 'glossary' ? 'active' : ''}" href="#/glossary/euthyphro-apology-crito">术语表</a>
         <a class="nav-link ${currentRoute === 'contributors' ? 'active' : ''}" href="#/contributors">贡献与信誉榜</a>
@@ -92,19 +122,22 @@ function renderTopbar(currentRoute) {
       </div>
 
       <div class="nav-right">
-        <button class="user-pill" id="open-account-btn" title="${state.cloudMode ? '登录或注册账号' : '切换演示角色或登录/注册'}">
-          ${
-            u
-              ? `<span class="avatar" style="background:${esc(u.avatar_color)}">${esc(u.display_name.slice(0, 1))}</span>
-                 <span><strong>${esc(u.display_name.split('（')[0])}</strong> <span class="text-muted text-sm">· ${esc(roleLabel(u.role).split(' ')[0])}</span></span>`
-              : `<span class="avatar" style="background:#8C8478">访</span><span>访客 · 登录</span>`
-          }
-        </button>
+        ${
+          u
+            ? `<button class="user-pill" id="open-account-btn" title="账号与设置">
+                 <span class="avatar" style="background:${esc(u.avatar_color)}">${esc(u.display_name.slice(0, 1))}</span>
+                 <span><strong>${esc(u.display_name.split('（')[0])}</strong> <span class="text-muted text-sm">· ${esc(roleLabel(u.role).split(' ')[0])}</span></span>
+               </button>`
+            : `<button type="button" class="user-pill user-pill-guest" id="open-account-btn" title="登录或注册后可参与校译">
+                 <span class="avatar" style="background:#8C8478">访</span><span>访客 · 登录</span>
+               </button>`
+        }
       </div>
     </div>
   `;
 
-  document.getElementById('open-account-btn').onclick = () => openAccountModal();
+  const accBtn = document.getElementById('open-account-btn');
+  if (accBtn) accBtn.onclick = () => openAccountModal();
 
   const searchInput = document.getElementById('topbar-search-input');
   const filterBtn = document.getElementById('topbar-filter-toggle');
@@ -112,7 +145,7 @@ function renderTopbar(currentRoute) {
 
   const triggerLibraryUpdate = () => {
     if (currentRoute !== 'library') {
-      location.hash = '#/';
+      location.hash = '#/library';
     } else if (typeof state.onLibraryFilterChange === 'function') {
       state.onLibraryFilterChange();
     }
@@ -496,7 +529,7 @@ function openCloudAuthModal(initialTab = 'login') {
       state.user = res.user;
       toast(`欢迎回来，${res.user.display_name}`, 'success');
       wrappedClose();
-      route();
+      afterAuthSuccess();
     } catch (err) {
       showMsg(err.message, 'danger');
     } finally {
@@ -551,7 +584,7 @@ function openCloudAuthModal(initialTab = 'login') {
         state.user = res.user;
         toast(`欢迎加入世界名著校译工程，${res.user.display_name}！`, 'success');
         wrappedClose();
-        route();
+        afterAuthSuccess();
       } else {
         showMsg(res.message || '验证邮件已发送，请查收收件箱并点击最新一封邮件中的确认链接。', 'success');
       }
@@ -695,7 +728,7 @@ function openAccountModal(initialMode = 'login') {
       state.user = res.user;
       toast(`欢迎回来，${res.user.display_name}`, 'success');
       close();
-      route();
+      afterAuthSuccess();
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -718,7 +751,7 @@ function openAccountModal(initialMode = 'login') {
       state.user = res.user;
       toast(`注册成功！欢迎加入世界名著校译工程，${res.user.display_name}`, 'success');
       close();
-      route();
+      afterAuthSuccess();
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -736,7 +769,21 @@ function openAccountModal(initialMode = 'login') {
   }
 }
 
+function afterAuthSuccess() {
+  const hash = location.hash || '#/';
+  if (hash === '#' || hash === '#/' || hash === '') {
+    location.hash = '#/library';
+  } else {
+    route();
+  }
+}
+
 async function route() {
+  cleanupLanding();
+  if (typeof state.routeCleanup === 'function') {
+    try { state.routeCleanup(); } catch {}
+    state.routeCleanup = null;
+  }
   const drawerRoot = document.getElementById('drawer-root');
   const modalRoot = document.getElementById('modal-root');
   if (drawerRoot) drawerRoot.innerHTML = '';
@@ -749,53 +796,84 @@ async function route() {
   const queryParams = new URLSearchParams(queryPart || '');
   const app = document.getElementById('app');
 
+  const isLanding = !segments.length;
+  document.body.classList.toggle('is-landing', isLanding);
+  document.documentElement.style.setProperty('--topbar-h', isLanding ? '0px' : `${Math.round(document.getElementById('topbar')?.getBoundingClientRect().height || 56)}px`);
+
+  const routeName = isLanding ? 'landing' : segments[0];
+  document.body.dataset.route = routeName;
+  if (!isLanding && !app.children.length) app.innerHTML = loadingHtml();
+
   try {
-    if (!segments.length) {
+    if (isLanding) {
+      renderLanding(app, {
+        onLogin: () => openAccountModal('login'),
+        onRegister: () => openAccountModal('register'),
+        onAccount: () => openAccountModal('profile'),
+        onGuest: () => {
+          location.hash = '#/library';
+        },
+      });
+    } else if (segments[0] === 'library') {
       renderTopbar('library');
+      const { renderLibrary } = await loadModule('library');
       await renderLibrary(app);
     } else if (segments[0] === 'book' && segments[1]) {
       renderTopbar('book');
+      const { renderBookDetail } = await loadModule('library');
       await renderBookDetail(app, segments[1], queryParams);
     } else if (segments[0] === 'read' && segments[1] && segments[2]) {
       renderTopbar('reader');
+      const { renderReader } = await loadModule('library');
       await renderReader(app, segments[1], Number(segments[2]));
     } else if (segments[0] === 'workbench' && segments[1] && segments[2]) {
       renderTopbar('workbench');
+      const { renderWorkbench } = await loadModule('workbench');
       await renderWorkbench(app, segments[1], Number(segments[2]), queryParams);
     } else if (segments[0] === 'glossary') {
       renderTopbar('glossary');
+      const { renderGlossary } = await loadModule('community');
       await renderGlossary(app, segments[1] || '');
     } else if (segments[0] === 'tasks') {
       renderTopbar('tasks');
+      const { renderMicroTasks } = await loadModule('community');
       await renderMicroTasks(app, queryParams);
     } else if (segments[0] === 'contributors') {
       renderTopbar('contributors');
+      const { renderContributors } = await loadModule('community');
       await renderContributors(app);
     } else if (segments[0] === 'governance') {
       renderTopbar('governance');
+      const { renderGovernance } = await loadModule('community');
       await renderGovernance(app);
     } else {
       renderTopbar('library');
+      const { renderLibrary } = await loadModule('library');
       await renderLibrary(app);
     }
   } catch (err) {
     console.error(err);
-    app.innerHTML = `<div class="container"><div class="panel empty-state"><h2>页面加载出错</h2><p>${esc(err.message)}</p><a class="btn mt-12" href="#/">返回公共书库</a></div></div>`;
+    document.body.classList.remove('is-landing');
+    renderTopbar('library');
+    app.innerHTML = `<div class="container"><div class="panel empty-state"><h2>页面加载出错</h2><p>${esc(err.message)}</p><a class="btn mt-12" href="#/library">返回公共书库</a></div></div>`;
   }
 }
 
 async function bootstrap() {
   const authRedirect = captureAuthRedirectFromHash();
-  const [meRes, demoRes, booksMetaRes] = await Promise.all([
-    api('/api/auth/me'),
-    api('/api/demo-accounts'),
-    api('/api/books'),
+  observeTopbarHeight();
+  const [meRes, demoRes] = await Promise.all([
+    api('/api/auth/me').catch(() => ({ user: null })),
+    api('/api/demo-accounts').catch(() => ({ accounts: [] })),
   ]);
   state.user = meRes.user;
   state.demoAccounts = demoRes.accounts || [];
-  if (booksMetaRes.facets) {
-    state.libraryFacets = booksMetaRes.facets;
-  }
+  // Facets for the topbar filter load in the background (the library route fetches the same cached list)
+  api('/api/books')
+    .then((booksMetaRes) => {
+      if (booksMetaRes.facets) state.libraryFacets = booksMetaRes.facets;
+    })
+    .catch(() => {});
 
   document.addEventListener('click', () => {
     if (filterPopoverOpen) {
@@ -807,6 +885,7 @@ async function bootstrap() {
 
   window.addEventListener('hashchange', route);
   await route();
+  prefetchModules();
   if (authRedirect?.error) {
     toast(authRedirect.error, 'error');
   } else if (authRedirect?.recovery && state.user) {

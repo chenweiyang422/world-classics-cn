@@ -7,6 +7,7 @@ export const state = {
   libraryFilters: { q: '', era: '', category: '', language: '', status: '' },
   libraryFacets: { eras: [], categories: [], languages: [], statuses: ['筹备中', '校对中', '已定稿'] },
   onLibraryFilterChange: null,
+  routeCleanup: null,
 };
 
 export async function api(path, options = {}) {
@@ -46,9 +47,13 @@ export function toast(msg, type = 'default') {
   if (!root) return;
   const el = document.createElement('div');
   el.className = `toast ${type === 'error' ? 'toast-error' : type === 'success' ? 'toast-success' : ''}`;
+  el.setAttribute('role', type === 'error' ? 'alert' : 'status');
   el.textContent = msg;
   root.appendChild(el);
-  setTimeout(() => el.remove(), 4200);
+  setTimeout(() => {
+    el.classList.add('is-leaving');
+    setTimeout(() => el.remove(), 220);
+  }, 4000);
 }
 
 export function roleLabel(role) {
@@ -97,22 +102,43 @@ export function formatTime(iso) {
 
 /**
  * Highlight known glossary terms inside Chinese translation text for immersive side-drawer lookup.
+ * Candidate phrases are computed once per glossary array (memoised) instead of once per paragraph.
  */
-export function highlightGlossaryTerms(text, glossary = []) {
-  if (!text || !glossary.length) return esc(text);
-
-  // Build map of clean Chinese phrases -> term object (longest first)
-  const candidates = [];
+const glossaryCandidateCache = new WeakMap();
+function getGlossaryCandidates(glossary) {
+  let cached = glossaryCandidateCache.get(glossary);
+  if (cached) return cached;
+  cached = [];
   for (const g of glossary) {
     const parts = String(g.standard_translation || '')
       .split(/[\/／、;；]/)
       .map((s) => s.replace(/（[^）]*）|\([^)]*\)/g, '').trim())
       .filter((s) => s.length >= 2 && s.length <= 12);
-    for (const p of parts) {
-      candidates.push({ phrase: p, term: g });
-    }
+    for (const p of parts) cached.push({ phrase: p, term: g });
   }
-  candidates.sort((a, b) => b.phrase.length - a.phrase.length);
+  cached.sort((a, b) => b.phrase.length - a.phrase.length);
+  glossaryCandidateCache.set(glossary, cached);
+  return cached;
+}
+
+/** Unified page-level loading placeholder used by every route while data is fetched. */
+export function loadingHtml(text = '正在加载…') {
+  return `<div class="page-loading" role="status" aria-live="polite"><span class="page-loading-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>${esc(text)}</span></div>`;
+}
+
+export function isTypingTarget(el) {
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+}
+
+/**
+ * Highlight known glossary terms inside Chinese translation text for immersive side-drawer lookup.
+ */
+export function highlightGlossaryTerms(text, glossary = []) {
+  if (!text || !glossary.length) return esc(text);
+
+  const candidates = getGlossaryCandidates(glossary);
 
   // Pick up to 12 unique phrases actually present in this paragraph
   const found = [];
@@ -147,11 +173,11 @@ export function openDrawer(title, bodyHtml) {
   root.innerHTML = `
     <div class="drawer-backdrop" id="drawer-close-bg"></div>
     <aside class="side-drawer" role="dialog" aria-label="${esc(title)}">
-      <div class="flex-between mb-12" style="padding-bottom:10px;border-bottom:1px solid var(--border)">
+      <div class="drawer-head">
         <h3 class="panel-title">${esc(title)}</h3>
-        <button class="btn btn-sm" id="drawer-close-btn">关闭 ✕</button>
+        <button class="icon-btn" id="drawer-close-btn" aria-label="关闭" title="关闭 (Esc)">✕</button>
       </div>
-      <div>${bodyHtml}</div>
+      <div class="drawer-body">${bodyHtml}</div>
     </aside>
   `;
   const onKey = (e) => {
@@ -176,9 +202,9 @@ export function openModal(title, bodyHtml, opts = {}) {
         ${
           opts.hideHeader
             ? ''
-            : `<div class="flex-between mb-12" style="padding-bottom:10px;border-bottom:1px solid var(--border)">
+            : `<div class="modal-head">
                  <h3 class="panel-title">${esc(title)}</h3>
-                 <button type="button" class="btn btn-sm" id="modal-close-btn">关闭 ✕</button>
+                 <button type="button" class="icon-btn" id="modal-close-btn" aria-label="关闭" title="关闭 (Esc)">✕</button>
                </div>`
         }
         <div id="modal-body">${bodyHtml}</div>

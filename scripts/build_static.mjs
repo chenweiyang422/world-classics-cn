@@ -5,6 +5,7 @@
  * 内置防密钥泄露守卫：严禁将 service_role key 注入前端构建产物。
  */
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -53,6 +54,47 @@ if (decodeJwtRole(supabaseAnonKey) === 'service_role') {
 fs.rmSync(DIST_DIR, { recursive: true, force: true });
 fs.cpSync(PUBLIC_DIR, DIST_DIR, { recursive: true });
 
+// Split every corpus shard into a tiny per-book meta.json + one file per chapter so the reader and
+// workbench only download the chapter being viewed (the largest shard is ~11 MB; a chapter is ~100 KB).
+// Full shards are kept for the admin "sync corpus to cloud" tools.
+const corpusDir = path.join(DIST_DIR, 'corpus');
+let splitBooks = 0;
+let splitChapters = 0;
+if (fs.existsSync(corpusDir)) {
+  for (const name of fs.readdirSync(corpusDir)) {
+    if (!name.endsWith('.json') || name === 'manifest.json') continue;
+    let shard;
+    try {
+      shard = JSON.parse(fs.readFileSync(path.join(corpusDir, name), 'utf-8'));
+    } catch {
+      continue;
+    }
+    if (!shard || !Array.isArray(shard.chapters)) continue;
+    const slug = shard.slug || name.replace(/\.json$/, '');
+    const outDir = path.join(corpusDir, slug);
+    fs.mkdirSync(outDir, { recursive: true });
+    const meta = {
+      slug,
+      title: shard.title,
+      has_translation: Boolean(shard.has_translation),
+      glossary: shard.glossary || [],
+      chapters: shard.chapters.map((c) => ({
+        chapter_index: c.chapter_index,
+        title: c.title,
+        start_page: c.start_page || 0,
+        end_page: c.end_page || 0,
+        para_count: (c.paragraphs || []).length,
+      })),
+    };
+    fs.writeFileSync(path.join(outDir, 'meta.json'), JSON.stringify(meta), 'utf-8');
+    for (const c of shard.chapters) {
+      fs.writeFileSync(path.join(outDir, `c${c.chapter_index}.json`), JSON.stringify(c), 'utf-8');
+      splitChapters++;
+    }
+    splitBooks++;
+  }
+}
+
 const envConfig = {
   ...(supabaseUrl ? { SUPABASE_URL: supabaseUrl } : {}),
   ...(supabaseAnonKey ? { SUPABASE_ANON_KEY: supabaseAnonKey } : {}),
@@ -64,7 +106,48 @@ fs.writeFileSync(
   'utf-8'
 );
 
-console.log(`✅ 构建完成：${DIST_DIR}`);
+// Compute content-based cache-busting version for CSS and ES modules so browsers never serve stale JS after deploy
+const hash = crypto.createHash('sha256');
+const jsDir = path.join(DIST_DIR, 'js');
+for (const file of ['styles.css', 'env-config.js']) {
+  const fp = path.join(DIST_DIR, file);
+  if (fs.existsSync(fp)) hash.update(fs.readFileSync(fp));
+}
+if (fs.existsSync(jsDir)) {
+  for (const name of fs.readdirSync(jsDir).filter((n) => n.endsWith('.js')).sort()) {
+    hash.update(fs.readFileSync(path.join(jsDir, name)));
+  }
+}
+const buildVer = hash.digest('hex').slice(0, 8);
+
+const indexPath = path.join(DIST_DIR, 'index.html');
+if (fs.existsSync(indexPath)) {
+  let html = fs.readFileSync(indexPath, 'utf-8');
+  const preload = ['api.js', 'supabaseAdapter.js']
+    .map((n) => `  <link rel="modulepreload" href="/js/${n}?v=${buildVer}" />`)
+    .join('\n');
+  const preconnect = supabaseUrl ? `  <link rel="preconnect" href="${supabaseUrl.replace(/\/+$/, '')}" crossorigin />\n` : '';
+  html = html
+    .replace(/(href="\/styles\.css)(")/, `$1?v=${buildVer}$2`)
+    .replace(/(src="\/env-config\.js)(")/, `$1?v=${buildVer}$2`)
+    .replace(/(src="\/js\/app\.js)(")/, `$1?v=${buildVer}$2`)
+    .replace('</head>', `${preconnect}${preload}\n</head>`);
+  fs.writeFileSync(indexPath, html, 'utf-8');
+}
+
+if (fs.existsSync(jsDir)) {
+  for (const name of fs.readdirSync(jsDir).filter((n) => n.endsWith('.js'))) {
+    const fp = path.join(jsDir, name);
+    const src = fs.readFileSync(fp, 'utf-8');
+    const rewritten = src
+      .replace(/(from\s+['"]\.\/[a-zA-Z0-9_-]+\.js)(['"])/g, `$1?v=${buildVer}$2`)
+      .replace(/(import\(\s*['"]\.\/[a-zA-Z0-9_-]+\.js)(['"]\s*\))/g, `$1?v=${buildVer}$2`);
+    if (rewritten !== src) fs.writeFileSync(fp, rewritten, 'utf-8');
+  }
+}
+
+console.log(`✅ 构建完成：${DIST_DIR} (assets v=${buildVer})`);
+console.log(`   书库分片：${splitBooks} 部 → ${splitChapters} 个章节文件（按章懒加载）`);
 console.log(
   supabaseUrl && supabaseAnonKey
     ? `   模式：云端 Supabase (${supabaseUrl})`
