@@ -450,6 +450,42 @@ export function getGitHubOAuthUrl() {
   return `${url}/auth/v1/authorize?provider=github&redirect_to=${redirectTo}`;
 }
 
+function parseShardFootnotes(sp, paraId) {
+  return (sp?.footnotes || []).map((fn, idx) => {
+    const raw = String(fn.text || '').trim();
+    const isOriginal = /^【(?:原注|原注／编者注|编者注)】/.test(raw);
+    const cleaned = raw.replace(/^【(?:译注|原注|编者注|原注／编者注|注释|按语)】\s*/, '');
+    return {
+      id: -(Math.abs(paraId) * 100 + idx + 1),
+      _static_note: true,
+      note_type: isOriginal ? 'original_note' : 'translator_note',
+      term_phrase: `注 [${fn.num}]`,
+      content: cleaned || raw,
+      author_name: isOriginal ? '原注 / 编者注' : 'AI 原译注',
+    };
+  });
+}
+
+function mergeOriginalFootnotes(dbAnnots, shardPara, paraId) {
+  const base = Array.isArray(dbAnnots) ? [...dbAnnots] : [];
+  const shardNotes = parseShardFootnotes(shardPara, paraId);
+  const sig = (s) => String(s || '').replace(/\s+/g, '').slice(0, 18);
+  const seen = new Set(base.map((a) => sig(a.content)));
+  for (const sn of shardNotes) {
+    const k = sig(sn.content);
+    if (k && seen.has(k)) continue;
+    if (k) seen.add(k);
+    base.push(sn);
+  }
+  base.sort((a, b) => {
+    const ao = Number.isInteger(a.anchor_offset) ? a.anchor_offset : Number.MAX_SAFE_INTEGER;
+    const bo = Number.isInteger(b.anchor_offset) ? b.anchor_offset : Number.MAX_SAFE_INTEGER;
+    if (ao !== bo) return ao - bo;
+    return (a.id || 0) - (b.id || 0);
+  });
+  return base;
+}
+
 /**
  * Main cloud API dispatcher mirroring local /api/* routes
  */
@@ -732,6 +768,7 @@ export async function cloudApi(pathWithQuery, options = {}) {
     const hasTranslation = Boolean(book?.pdf_filename) || Boolean(shard?.has_translation);
 
     const dbByIndex = new Map(dbParas.map((p) => [p.para_index, p]));
+    const shardByIndex = new Map((shardCh?.paragraphs || []).map((sp) => [sp.para_index, sp]));
     let combined = [];
 
     if (shardCh?.paragraphs?.length && shardCh.paragraphs.length > dbParas.length) {
@@ -745,13 +782,7 @@ export async function cloudApi(pathWithQuery, options = {}) {
           const ai = hasTranslation ? (sp.ai_draft ?? '') : '';
           const st = hasTranslation && book?.status === '已定稿' ? '已定稿' : '待初校';
           const pid = -(Math.abs(chId) * 100000 + sp.para_index);
-          const annots = (sp.footnotes || []).map((fn, idx) => ({
-            id: pid * 100 - idx,
-            note_type: String(fn.text || '').includes('【原注】') ? 'original_note' : 'translator_note',
-            term_phrase: `注 [${fn.num}]`,
-            content: String(fn.text || '').replace(/^【[译原]注】\s*/, ''),
-            author_name: '编辑部',
-          }));
+          const annots = parseShardFootnotes(sp, pid);
           const obj = {
             id: pid,
             _static: true,
@@ -822,7 +853,7 @@ export async function cloudApi(pathWithQuery, options = {}) {
 
     const finalParas = sliced.map((p) => {
       if (p._static) return p;
-      const aList = annotsByPara[p.id] || [];
+      const aList = mergeOriginalFootnotes(annotsByPara[p.id] || [], shardByIndex.get(p.para_index), p.id);
       return {
         ...p,
         annotations: aList,
@@ -906,6 +937,16 @@ export async function cloudApi(pathWithQuery, options = {}) {
       chapter_index: chs?.[0]?.chapter_index || 1,
     };
 
+    const shardCh = paragraph.book_slug
+      ? await loadChapterShard(paragraph.book_slug, paragraph.chapter_index).catch(() => null)
+      : null;
+    const shardPara = (shardCh?.paragraphs || []).find((sp) => sp.para_index === para.para_index);
+    const mappedAnnots = mergeOriginalFootnotes(
+      (annots || []).map((a) => ({ ...a, author_name: a.author_name_snapshot || '编辑部' })),
+      shardPara,
+      pid
+    );
+
     const approved = (revs || []).filter((r) => r.status === 'approved' && r.version_num).sort((a, b) => a.version_num - b.version_num);
     const versions = [
       {
@@ -949,7 +990,7 @@ export async function cloudApi(pathWithQuery, options = {}) {
         author_name: c.profiles?.display_name || '译者',
         author_color: c.profiles?.avatar_color || '#284664',
       })),
-      annotations: (annots || []).map((a) => ({ ...a, author_name: a.author_name_snapshot || '编辑部' })),
+      annotations: mappedAnnots,
       errata: errata || [],
       glossaryWarnings: checkGlossary(para.original_text, para.ai_draft, para.current_translation, glossary),
     };

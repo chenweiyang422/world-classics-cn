@@ -174,7 +174,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       const baseText = p.current_translation || '';
       const existing = pendingEdits.get(p.id);
       if (existing) {
-        if (existing.text === baseText) {
+        if (existing.text === baseText || (existing.baseText !== undefined && existing.baseText !== baseText)) {
           pendingEdits.delete(p.id);
           clearDraft(p.id);
         } else {
@@ -187,17 +187,21 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         continue;
       }
       const d = readDraft(p.id);
-      if (d && typeof d.text === 'string' && d.text !== baseText) {
-        pendingEdits.set(p.id, {
-          paraId: p.id,
-          para_index: p.para_index,
-          anchor: p.anchor,
-          original_text: p.original_text || '',
-          baseText,
-          text: d.text,
-          status: p.status,
-          _static: p._static,
-        });
+      if (d && typeof d.text === 'string') {
+        if (d.base !== undefined && d.base !== baseText) {
+          clearDraft(p.id);
+        } else if (d.text !== baseText) {
+          pendingEdits.set(p.id, {
+            paraId: p.id,
+            para_index: p.para_index,
+            anchor: p.anchor,
+            original_text: p.original_text || '',
+            baseText,
+            text: d.text,
+            status: p.status,
+            _static: p._static,
+          });
+        }
       }
     }
   }

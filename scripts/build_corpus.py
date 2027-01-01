@@ -393,9 +393,8 @@ def extract_epub_paragraphs(epub_path: str):
 
 
 def parse_pdf_page(text: str, book_title: str, chapter_title: str):
-    """Split a PDF page into body lines and footnote entries."""
+    """Split a PDF page into body lines and footnote entries cleanly without header leaks."""
     lines = [l.rstrip() for l in text.split("\n")]
-    # Drop empty leading/trailing lines
     while lines and not lines[0].strip():
         lines.pop(0)
     while lines and not lines[-1].strip():
@@ -407,16 +406,21 @@ def parse_pdf_page(text: str, book_title: str, chapter_title: str):
     if re.match(r"^(\d+|[ivxlcdm]+)$", lines[-1].strip(), re.I):
         lines.pop()
 
-    # Drop running header on line 0
-    if lines:
+    # Drop running header on line 0 (whitespace-insensitive comparison)
+    if lines and len(lines) > 2:
         first = lines[0].strip()
-        clean_bt = book_title.replace("《", "").replace("》", "")
+        first_ns = re.sub(r"\s+", "", first)
+        clean_bt = re.sub(r"\s+", "", book_title.replace("《", "").replace("》", ""))
+        ch_ns = re.sub(r"\s+", "", chapter_title)
         if (
-            first == f"《{clean_bt}》"
-            or first == clean_bt
-            or first == chapter_title
-            or (len(first) < 42 and (first in chapter_title or chapter_title.startswith(first)))
-            and len(lines) > 2
+            first_ns == f"《{clean_bt}》"
+            or first_ns == clean_bt
+            or first_ns == ch_ns
+            or (
+                len(first_ns) >= 3
+                and len(first_ns) <= 44
+                and (first_ns in ch_ns or ch_ns.startswith(first_ns) or first_ns.startswith(ch_ns))
+            )
         ):
             lines.pop(0)
 
@@ -426,22 +430,37 @@ def parse_pdf_page(text: str, book_title: str, chapter_title: str):
     cur_fn_num = None
     cur_fn_buf = []
 
-    fn_start_re = re.compile(r"^\[(\d+)\]\s*(【[译原]注】.*|.+)")
+    # Match all footnote tag variants: 【译注】, 【原注】, 【编者注】, 【原注／编者注】, 【 译 注 】, etc.
+    fn_tagged_re = re.compile(r"^\[(\d+)\]\s*(【[^】]{1,14}】.*)$")
+    fn_any_re = re.compile(r"^\[(\d+)\]\s+(.+)$")
+
     for ln in lines:
         st = ln.strip()
         if not st:
             continue
-        m = fn_start_re.match(st)
-        if m and ("【译注】" in st or "【原注】" in st or in_fn):
+        m_tag = fn_tagged_re.match(st)
+        m_any = fn_any_re.match(st) if in_fn else None
+        if m_tag:
             if cur_fn_num is not None:
                 footnotes[cur_fn_num] = "".join(cur_fn_buf).strip()
             in_fn = True
-            cur_fn_num = m.group(1)
-            cur_fn_buf = [m.group(2).strip()]
+            cur_fn_num = m_tag.group(1)
+            # Normalize spaced tags like 【 译 注 】 -> 【译注】
+            norm_fn = re.sub(r"【\s*([^】]+?)\s*】", lambda mm: "【" + re.sub(r"\s+", "", mm.group(1)) + "】", m_tag.group(2).strip(), count=1)
+            cur_fn_buf = [norm_fn]
+        elif m_any:
+            if cur_fn_num is not None:
+                footnotes[cur_fn_num] = "".join(cur_fn_buf).strip()
+            cur_fn_num = m_any.group(1)
+            cur_fn_buf = [m_any.group(2).strip()]
         elif in_fn:
             cur_fn_buf.append(st)
         else:
-            body_lines.append(ln)
+            # Attach stray single-punctuation lines (e.g. "。" after "[2]\n。") to previous body line
+            if body_lines and len(st) <= 2 and all(ch in "。？！…」』”：；，、.,!?;:）)" for ch in st):
+                body_lines[-1] = body_lines[-1].rstrip() + st
+            else:
+                body_lines.append(ln)
 
     if cur_fn_num is not None:
         footnotes[cur_fn_num] = "".join(cur_fn_buf).strip()
@@ -509,16 +528,17 @@ def lines_to_paragraphs(all_lines):
 
 
 def pages_to_paragraphs(page_blocks, book_title, chapter_title):
-    """Better paragraph reconstruction using per-line visual length from PDF pages."""
+    """Reconstruct natural Chinese paragraphs from PDF pages without mid-sentence cuts or header leaks."""
     paras = []
-    footnotes_by_para = {}
     all_footnotes = {}
 
     cur = ""
     prev_line_len = 0
     end_punct = set("。？！…」』”")
     speaker_re = re.compile(r"^(【\d+[a-e]】\s*)?[\u4e00-\u9fa5·]{2,8}：")
-    struct_re = re.compile(r"^(定义\s*[一二三四五六七八九十\dIVX]+|公理\s*[一二三四五六七八九十\dIVX]+|命题\s*[一二三四五六七八九十\dIVX]+|证明[：:]|推论|附释|引理|公设|§\s*\d+|第[一二三四五六七八九十百\d]+[章节节])")
+    struct_re = re.compile(
+        r"^(定义\s*[一二三四五六七八九十\dIVX]+|公理\s*[一二三四五六七八九十\dIVX]+|命题\s*[一二三四五六七八九十\dIVX]+|证明[：:]|推论[一二三四五六七八九十\d]*[：:]|附释[一二三四五六七八九十\d]*[：:]|引理\s*\d+|公设\s*\d+|§\s*\d+|第[一二三四五六七八九十百\d]+[章节卷篇部])"
+    )
 
     # Estimate typical full line width in this chapter
     lengths = []
@@ -541,7 +561,6 @@ def pages_to_paragraphs(page_blocks, book_title, chapter_title):
 
     for idx_pg, (pg_num, blines, fns) in enumerate(parsed_pages):
         for k, v in fns.items():
-            # Map footnote number to text (chapter-scoped)
             all_footnotes[f"{pg_num}:{k}"] = (k, v)
             if k not in all_footnotes:
                 all_footnotes[k] = v
@@ -550,7 +569,7 @@ def pages_to_paragraphs(page_blocks, book_title, chapter_title):
             st = ln.strip()
             if not st:
                 continue
-            # Skip chapter title line repeated on first page of chapter
+            # Skip chapter title / subtitle lines repeated on first page of chapter
             st_nospace = re.sub(r"\s+", "", st)
             ch_nospace = re.sub(r"\s+", "", chapter_title)
             if idx_pg == 0 and idx_ln <= 2 and (
@@ -565,12 +584,15 @@ def pages_to_paragraphs(page_blocks, book_title, chapter_title):
                 prev_line_len = len(st)
                 continue
 
-            prev_ends_sent = (cur[-1] in end_punct) or bool(re.search(r"[。？！…」』”]\[\d+\]$", cur))
-            is_speaker = bool(speaker_re.match(st))
-            is_struct = bool(struct_re.match(st))
-            is_short_break = prev_line_len <= short_thresh and (prev_ends_sent or cur.endswith("："))
+            prev_ends_sent = (cur[-1] in end_punct) or bool(re.search(r"[。？！…」』”](\[\d+\])+$", cur))
+            prev_ends_epigraph = bool(re.match(r"^——.+(\[\d+\])*$", cur.split("\n")[-1]))
+            # Only allow speaker/structure breaks when the previous line actually finished a sentence or heading!
+            is_speaker = prev_ends_sent and bool(speaker_re.match(st))
+            is_struct = (prev_ends_sent or prev_line_len <= short_thresh) and bool(struct_re.match(st))
+            is_short_break = prev_line_len <= short_thresh and (prev_ends_sent or cur.endswith("：") or prev_ends_epigraph)
+            is_epigraph_line = prev_ends_sent and st.startswith("——") and len(st) <= 42
 
-            if is_speaker or is_struct or is_short_break:
+            if is_speaker or is_struct or is_short_break or is_epigraph_line:
                 flush()
                 cur = st
             else:
@@ -579,43 +601,34 @@ def pages_to_paragraphs(page_blocks, book_title, chapter_title):
 
     flush()
 
-    # Post-merge tiny stray fragments (<10 chars) unless dialogue
+    # Post-merge tiny stray fragments (<10 chars) unless dialogue or structural heading
     merged = []
     for p in paras:
-        if merged and len(p) < 12 and "：" not in p and not struct_re.match(p):
+        if merged and len(p) < 12 and "：" not in p and not struct_re.match(p) and not p.startswith("——"):
             merged[-1] = smart_join_cn(merged[-1], p)
         else:
             merged.append(p)
 
-    # Split overly huge paragraphs (>650 chars) at clean sentence/anchor boundaries
+    # Split overly huge paragraphs (>820 chars) strictly at clean sentence boundaries (NEVER mid-sentence!)
     final_paras = []
+    sent_find_re = re.compile(r".+?(?:[。？！](?:[」』”’]|\[\d+\])*|$)")
     for p in merged:
-        if len(p) <= 650:
+        if len(p) <= 820:
             final_paras.append(p)
         else:
-            # Prefer splitting on Stephanus/Bekker anchors 【...】 if present
-            parts = re.split(r"(?=【\d+[a-e]】)", p)
-            if len(parts) > 1:
-                acc = ""
-                for pt in parts:
-                    if acc and len(acc) + len(pt) > 480:
-                        final_paras.append(acc.strip())
-                        acc = pt
-                    else:
-                        acc += pt
-                if acc.strip():
+            sents = [s for s in sent_find_re.findall(p) if s]
+            if len(sents) <= 1:
+                final_paras.append(p)
+                continue
+            acc = ""
+            for s in sents:
+                if acc and len(acc) + len(s) > 520:
                     final_paras.append(acc.strip())
-            else:
-                sents = re.split(r"(?<=[。？！])", p)
-                acc = ""
-                for s in sents:
-                    if acc and len(acc) + len(s) > 420:
-                        final_paras.append(acc.strip())
-                        acc = s
-                    else:
-                        acc += s
-                if acc.strip():
-                    final_paras.append(acc.strip())
+                    acc = s
+                else:
+                    acc += s
+            if acc.strip():
+                final_paras.append(acc.strip())
 
     # Attach footnotes referenced as [n] in each paragraph
     attached = []
