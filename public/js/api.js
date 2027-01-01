@@ -168,6 +168,77 @@ export function highlightGlossaryTerms(text, glossary = []) {
     .join('');
 }
 
+/**
+ * Render translation text with both glossary term highlights AND inline superscript footnote markers
+ * placed at each annotation's exact anchor_offset (or matched phrase / legacy [n] fallback).
+ */
+export function renderTranslationWithAnnotations(text, glossary = [], annotations = [], paraId = 0, opts = {}) {
+  const raw = String(text || '');
+  const list = Array.isArray(annotations) ? annotations : [];
+  const pendingOffset =
+    opts && Number.isInteger(opts.pendingOffset) && opts.pendingOffset >= 0 && opts.pendingOffset <= raw.length
+      ? opts.pendingOffset
+      : null;
+
+  if (!list.length && pendingOffset === null) {
+    return highlightGlossaryTerms(raw, glossary);
+  }
+
+  const markersByPos = new Map();
+  const pushMarker = (pos, html) => {
+    const clamped = Math.max(0, Math.min(raw.length, pos));
+    if (!markersByPos.has(clamped)) markersByPos.set(clamped, []);
+    markersByPos.get(clamped).push(html);
+  };
+
+  const typeName = (t) => (t === 'original_note' ? '原注' : t === 'allusion' ? '典故注' : '译注');
+
+  list.forEach((a, idx) => {
+    const label = `${typeName(a.note_type)} · ${a.term_phrase || `注 ${idx + 1}`}`;
+    const supHtml = `<sup class="note-ref" data-para-id="${paraId}" data-annot-idx="${idx}" title="${esc(label)}">${idx + 1}</sup>`;
+    if (Number.isInteger(a.anchor_offset) && a.anchor_offset >= 0 && a.anchor_offset <= raw.length) {
+      pushMarker(a.anchor_offset, supHtml);
+      return;
+    }
+    const phrase = String(a.term_phrase || '').trim();
+    const legacyNum = phrase.match(/^注\s*\[(\d+)\]$/);
+    if (legacyNum) {
+      const token = `[${legacyNum[1]}]`;
+      const pos = raw.indexOf(token);
+      if (pos >= 0) {
+        pushMarker(pos + token.length, supHtml);
+        return;
+      }
+    } else if (phrase) {
+      const pos = raw.indexOf(phrase);
+      if (pos >= 0) {
+        pushMarker(pos + phrase.length, supHtml);
+        return;
+      }
+    }
+    pushMarker(raw.length, supHtml);
+  });
+
+  if (pendingOffset !== null) {
+    pushMarker(pendingOffset, `<span class="wb-note-caret" title="新译注插入位置">注</span>`);
+  }
+
+  const positions = [...markersByPos.keys()].sort((a, b) => a - b);
+  let out = '';
+  let cursor = 0;
+  for (const pos of positions) {
+    if (pos > cursor) {
+      out += highlightGlossaryTerms(raw.slice(cursor, pos), glossary);
+    }
+    out += markersByPos.get(pos).join('');
+    cursor = pos;
+  }
+  if (cursor < raw.length) {
+    out += highlightGlossaryTerms(raw.slice(cursor), glossary);
+  }
+  return out;
+}
+
 export function openDrawer(title, bodyHtml) {
   const root = document.getElementById('drawer-root');
   root.innerHTML = `

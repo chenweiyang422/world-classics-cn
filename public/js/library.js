@@ -7,6 +7,7 @@ import {
   isOriginalOnlyBook,
   toast,
   highlightGlossaryTerms,
+  renderTranslationWithAnnotations,
   openDrawer,
   openModal,
   loadingHtml,
@@ -254,6 +255,7 @@ function openBookSpread(bookSummary, { coverRect = null, getCoverRect = null, on
           }
           ${firstChapterId ? `<a class="btn btn-sm btn-primary" href="#/workbench/${encodeURIComponent(book.slug)}/${firstChapterId}" data-book-nav>${origOnly ? '参与首译' : '翻译工作台'}</a>` : ''}
           <a class="btn btn-sm" href="#/glossary/${encodeURIComponent(book.slug)}" data-book-nav>术语表（${glossaryCount}）</a>
+          ${!origOnly ? `<button type="button" class="btn btn-sm" id="book-pdf-prompt-btn" title="复制提示词给你的 AI Agent，直接读取网页公开数据并按经典学术风格输出 PDF">PDF 输出</button>` : ''}
         </div>
 
         <dl class="book-colophon-kv">
@@ -402,6 +404,10 @@ function openBookSpread(bookSummary, { coverRect = null, getCoverRect = null, on
       }
 
       bindCloseBtns();
+      const pdfPromptBtn = document.getElementById('book-pdf-prompt-btn');
+      if (pdfPromptBtn && !origOnly) {
+        pdfPromptBtn.onclick = () => openPdfPromptDialog(book, chapters, glossaryCount);
+      }
       modalRoot.querySelectorAll('[data-book-nav]').forEach((a) => {
         a.addEventListener('click', async (ev) => {
           const href = a.getAttribute('href') || '';
@@ -431,6 +437,186 @@ function openBookSpread(bookSummary, { coverRect = null, getCoverRect = null, on
         leftPage.innerHTML += `<div class="alert alert-danger mt-12">加载书目详情失败：${esc(err.message)}</div>`;
       }
     });
+}
+
+function buildPdfAgentPrompt(book, chapters, { bilingual = false, includeGlossary = true } = {}) {
+  const siteOrigin =
+    /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(location.origin)
+      ? 'https://worldclassics.pages.dev'
+      : location.origin;
+  const slugEnc = encodeURIComponent(book.slug);
+  const corpusUrl = `${siteOrigin}/corpus/${slugEnc}.json`;
+  const chapterUrlTpl = `${siteOrigin}/corpus/${slugEnc}/c{chapter_index}.json`;
+  const bookPageUrl = `${siteOrigin}/#/book/${slugEnc}`;
+
+  const lines = [
+    `请帮我从「世界名著校译工程（worldclassics）」公开网页数据中读取《${book.title}》的完整译文与注释，并按经典学术译著排印风格生成一部可印刷、可阅读的高质量 PDF 文件（输出文件名：${book.title}.pdf）。无需任何 API 密钥，所有数据均可通过 HTTP GET 直接获取。`,
+    '',
+    '## 一、公开数据源（免 API，直接读取）',
+    `- 全书完整静态 JSON（推荐优先拉取）：${corpusUrl}`,
+    `- 按章分片 JSON（共 ${chapters.length} 章，可按需分章拉取）：${chapterUrlTpl}（chapter_index 为 1..${chapters.length}）`,
+    `- 书目网页参考：${bookPageUrl}`,
+    '- JSON 数据结构说明：',
+    '  - 顶层字段：`slug`、`title`、`has_translation`、`chapters[]`、`glossary[]`',
+    '  - `chapters[]` 每项含：`chapter_index`、`title`、`paragraphs[]`',
+    '  - `paragraphs[]` 每项含：`para_index`（段序）、`anchor`（原著标准页码/节号，如 1447a）、`original_text`（原著原文）、`ai_draft`（中文译文正文，内含 `[1]` 等脚注上标编号）、`footnotes[]`（数组，每项为 `{ "num": 编号, "text": "【译注】/【原注】..." }`）',
+    '  - `glossary[]` 每项含：`original_term`（原文术语）、`standard_translation`（标准译名）、`rationale`（语境变体与学术辨析说明）、`category`',
+    '',
+    '## 二、书目版权与扉页信息',
+    `- 中文书名：${book.title}`,
+    `- 原著书名：${book.original_title || '—'}`,
+    `- 作者：${book.author}${book.author_original ? `（${book.author_original}${book.author_dates ? `，${book.author_dates}` : ''}）` : ''}`,
+    `- 时代与学科：${book.era || '—'} · ${book.category || '—'} · 原著语种：${book.language || '—'}`,
+    `- 公有底本：${book.source_edition || '—'}${book.source_url ? `（${book.source_url}）` : ''}`,
+    `- 版权核验：${book.copyright_status || '公有领域原著'}`,
+    `- 开放协议：${book.license_name || 'CC BY-SA 4.0'}（世界名著校译工程 · worldclassics）`,
+  ];
+
+  if (book.style_guide) {
+    lines.push('', '### 凡例与译注说明参考', String(book.style_guide).trim());
+  }
+
+  lines.push(
+    '',
+    '## 三、PDF 排印与视觉风格规范（经典中文学术译著版式）',
+    '请严格遵循以下经典学术书籍排印规范（类似商务印书馆/牛津古典文本中文学术精装风格）：',
+    '1. **纸张与版心**：A4 竖版纯白纸底，页边距上下 `26mm`、左右 `25mm`，版面留白疏朗克制。',
+    '2. **字体与正文**：中文正文使用宋体/明体衬线字体（优先 `Source Han Serif SC` / `Noto Serif CJK SC` / `Songti SC` / `STSong`），字号 `10.5pt–11pt`，行距 `1.75–1.85`；外文（古希腊语/拉丁语/德/法/英语等）使用衬线字体（如 `Georgia` / `Linux Libertine` / `Times New Roman`），确保希腊文重音与变音符号完整显示不缺字。',
+    '3. **全书结构与页码体系**：',
+    '   - **扉页（第 1 页，无页眉页码）**：居中偏上依次排布大号加粗中文书名（`28–32pt`）、斜体原著书名（`12pt` 深灰）、细居中分隔横线（宽约 `36%`，`0.5pt #999`）、作者行（`〔时代/国别〕作者　著`，`13pt`）与外文作者名（`10pt` 浅灰）；页底居中以 `8.5pt` 浅灰字排布底本出处、开放协议与 `世界名著校译工程 · worldclassics`。',
+    '   - **凡例与译注说明（罗马数字页码 `i` 起）**：居中加粗标题，正文首行缩进两字（`2em`），两端对齐。',
+    '   - **目录（罗马数字页码续排）**：居中标题 `目　录`，各章标题与右对齐阿拉伯页码间用点状引导线（`......`）连接' +
+      (includeGlossary ? '，末行附 `附录：核心术语与专名翻译对照表`。' : '。'),
+    '   - **正文各章（每章新起一页，阿拉伯数字页码 `1` 起居中置于页脚）**：',
+    '     - 章节首页不显示页眉，顶部居中依次排布浅灰章序（`10.5pt`）、大号加粗章题（`20–22pt`）及留白；',
+    '     - 章内后续页顶部设浅灰页眉（`8.5pt`，偶数页左对齐书名 `《' + book.title + '》`，奇数页右对齐当前章题）配 `0.5pt` 浅灰底线；',
+    bilingual
+      ? '     - **双语对照排版**：每段采用左右双栏或上原下译对照排布，原文使用 `9.5pt` 浅灰衬线体，中文译文使用 `10.5pt` 宋体并保持清晰对应关系；'
+      : '     - **纯中文学术版排版**：每段使用 `ai_draft` 译文，首行缩进 `2em`、两端对齐；若段落含原著页码锚点（如 `【1447a】`），以小号浅灰置于段首，不打断阅读韵律；',
+    '     - **当页页底脚注**：将正文中的 `[n]` 渲染为上标数字，并在对应页面底部以左侧短细线（宽 `30%`，`0.5pt`）分隔，采用悬挂缩进排布 `8.5pt` 宋体脚注（完整保留 `【原注】` / `【译注】` 前缀）。',
+    includeGlossary
+      ? '   - **附录：核心术语与专名翻译对照表（新起一页）**：居中排主标题及英文副标题 `Glossary of Key Terms and Proper Names`，使用三线学术表格（淡灰表头底色、细横线分隔、无竖线），三列分别为「原文」「标准译名」「语境变体与学术辨析说明」。'
+      : '   - **无需附术语表附录**，正文结束后直接收尾即可。',
+    '',
+    '## 四、执行要求',
+    '- 请使用你本地可用的排版工具（优先推荐 **Typst** 或 **XeLaTeX**，亦可采用 **HTML/CSS `@page` + Playwright / WeasyPrint**）编写自动化脚本拉取上述 JSON 并生成完整 PDF，不要遗漏任何章节、段落或脚注。',
+    `- 生成后请快速抽检扉页、目录页码、正文字体（特别是${book.language || '外文'}特殊字符）与页底脚注对齐情况，确认无乱码或截断后将最终 \`${book.title}.pdf\` 路径交付给我。`
+  );
+
+  return lines.join('\n');
+}
+
+function openPdfPromptDialog(book, chapters, glossaryCount) {
+  const existing = document.getElementById('pdf-prompt-backdrop');
+  if (existing) existing.remove();
+
+  let bilingual = false;
+  let includeGlossary = glossaryCount > 0;
+
+  const backdrop = document.createElement('div');
+  backdrop.id = 'pdf-prompt-backdrop';
+  backdrop.className = 'pdf-prompt-backdrop';
+  backdrop.innerHTML = `
+    <div class="pdf-prompt-dialog" role="dialog" aria-modal="true" aria-label="PDF 输出提示词">
+      <div class="pdf-prompt-head">
+        <div>
+          <h3 class="pdf-prompt-title">PDF 输出提示词 · 《${esc(book.title)}》</h3>
+          <p class="pdf-prompt-desc">复制下方提示词发给你的 AI Agent（Claude Code、Cursor、Antigravity 等），Agent 将自动读取本站公开语料并按经典学术书样式生成 PDF，无需 API。</p>
+        </div>
+        <button type="button" class="icon-btn" id="pdf-prompt-close" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="pdf-prompt-options">
+        <div class="seg-toggle" role="group" aria-label="排版模式">
+          <button type="button" class="active" id="pdf-opt-pure">纯中文学术版</button>
+          <button type="button" id="pdf-opt-bi">原译双语对照</button>
+        </div>
+        ${
+          glossaryCount > 0
+            ? `<label class="pdf-opt-check">
+                 <input type="checkbox" id="pdf-opt-glossary" checked />
+                 <span>附核心术语对照表（${glossaryCount} 条）</span>
+               </label>`
+            : ''
+        }
+      </div>
+
+      <textarea class="pdf-prompt-textarea" id="pdf-prompt-text" readonly spellcheck="false"></textarea>
+
+      <div class="pdf-prompt-foot">
+        <span class="text-sm text-muted">公开静态语料 · 共 ${chapters.length} 章 · 免 API 密钥</span>
+        <div class="flex-row" style="gap:8px">
+          <button type="button" class="btn btn-sm" id="pdf-prompt-cancel">关闭</button>
+          <button type="button" class="btn btn-sm btn-primary" id="pdf-prompt-copy">复制提示词</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(backdrop);
+
+  const ta = document.getElementById('pdf-prompt-text');
+  const pureBtn = document.getElementById('pdf-opt-pure');
+  const biBtn = document.getElementById('pdf-opt-bi');
+  const glossChk = document.getElementById('pdf-opt-glossary');
+  const copyBtn = document.getElementById('pdf-prompt-copy');
+
+  const refreshPrompt = () => {
+    ta.value = buildPdfAgentPrompt(book, chapters, { bilingual, includeGlossary });
+  };
+  refreshPrompt();
+
+  pureBtn.onclick = () => {
+    bilingual = false;
+    pureBtn.classList.add('active');
+    biBtn.classList.remove('active');
+    refreshPrompt();
+  };
+  biBtn.onclick = () => {
+    bilingual = true;
+    biBtn.classList.add('active');
+    pureBtn.classList.remove('active');
+    refreshPrompt();
+  };
+  if (glossChk) {
+    glossChk.onchange = () => {
+      includeGlossary = glossChk.checked;
+      refreshPrompt();
+    };
+  }
+
+  copyBtn.onclick = async () => {
+    const text = ta.value;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      ta.focus();
+      ta.select();
+      document.execCommand('copy');
+    }
+    copyBtn.textContent = '已复制 ✓';
+    toast(`已复制《${book.title}》PDF 输出提示词，发送给你的 Agent 即可生成 PDF`, 'success');
+    setTimeout(() => {
+      if (copyBtn.isConnected) copyBtn.textContent = '复制提示词';
+    }, 2000);
+  };
+
+  const closeDialog = () => {
+    document.removeEventListener('keydown', onEsc, true);
+    backdrop.remove();
+  };
+  const onEsc = (e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      closeDialog();
+    }
+  };
+  document.addEventListener('keydown', onEsc, true);
+  document.getElementById('pdf-prompt-close').onclick = closeDialog;
+  document.getElementById('pdf-prompt-cancel').onclick = closeDialog;
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeDialog();
+  });
 }
 
 // ============================================================
@@ -1253,13 +1439,9 @@ export async function renderReader(root, slug, chapterId) {
               ? paragraphs
                   .map((p) => {
                     const hasTrans = String(p.current_translation || '').trim().length > 0;
-                    const highlighted = hasTrans ? highlightGlossaryTerms(p.current_translation, glossary) : '';
-                    const noteRefs = (p.annotations || [])
-                      .map(
-                        (a, idx) =>
-                          `<sup class="note-ref" data-para-id="${p.id}" data-annot-idx="${idx}" title="${esc(a.term_phrase)}">${idx + 1}</sup>`
-                      )
-                      .join('');
+                    const renderedTrans = hasTrans
+                      ? renderTranslationWithAnnotations(p.current_translation, glossary, p.annotations || [], p.id)
+                      : '';
                     const hoverTools = hasTrans
                       ? `
                 <div class="reader-para-hover-actions">
@@ -1279,13 +1461,13 @@ export async function renderReader(root, slug, chapterId) {
                       return `
                   <div class="reader-pair" id="rd-p-${p.id}">
                     <div class="reader-orig">${esc(p.original_text)}</div>
-                    <div class="reader-trans">${hasTrans ? `${highlighted}${noteRefs}` : `<span class="wb-untranslated-hint">（暂未翻译）</span>`}</div>
+                    <div class="reader-trans">${hasTrans ? renderedTrans : `<span class="wb-untranslated-hint">（暂未翻译）</span>`}</div>
                     ${hoverTools}
                   </div>`;
                     }
                     return `
                 <div class="reader-para" id="rd-p-${p.id}">
-                  <div class="reader-trans">${hasTrans ? `${highlighted}${noteRefs}` : `<span class="reader-orig-text">${esc(p.original_text)}</span>`}</div>
+                  <div class="reader-trans">${hasTrans ? renderedTrans : `<span class="reader-orig-text">${esc(p.original_text)}</span>`}</div>
                   ${hoverTools}
                 </div>`;
                   })

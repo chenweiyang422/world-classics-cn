@@ -4886,3 +4886,334 @@ body.is-gallery .shelf-tier-meta { color: rgba(243, 238, 228, 0.42); }
     animation: none !important;
   }
 }
+
+/* ============================================================
+   PDF Export Agent Prompt Dialog (Colophon left page)
+   ============================================================ */
+.pdf-prompt-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: rgba(12, 11, 10, 0.58);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  animation: fadeIn 0.18s ease;
+}
+
+.pdf-prompt-dialog {
+  --ink: #1E1B18;
+  --ink-secondary: #4B453E;
+  --ink-muted: #6B645A;
+  --surface: #FFFFFF;
+  --surface-warm: #EFE8DC;
+  --border: #DDD5C7;
+  --border-strong: #C9BFAE;
+  width: min(680px, 94vw);
+  max-height: min(84vh, 720px);
+  background: #FAF7F2;
+  color: #1E1B18;
+  border: 1px solid #DFD7C8;
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  padding: 22px 24px 18px;
+  gap: 14px;
+  font-family: var(--font-sans);
+}
+
+.pdf-prompt-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pdf-prompt-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 18px;
+  font-weight: 700;
+  color: #1E1B18;
+}
+
+.pdf-prompt-desc {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #6B645A;
+}
+
+.pdf-prompt-options {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pdf-opt-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #4B453E;
+  cursor: pointer;
+  user-select: none;
+}
+
+.pdf-prompt-textarea {
+  flex: 1;
+  min-height: 300px;
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  padding: 14px 16px;
+  border-radius: 8px;
+  border: 1px solid #DDD5C7;
+  background: #FFFFFF;
+  color: #24201C;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", monospace;
+  font-size: 12.5px;
+  line-height: 1.68;
+  outline: none;
+}
+
+.pdf-prompt-textarea:focus {
+  border-color: #9A4A36;
+}
+
+.pdf-prompt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+/* ============================================================
+   Collapsible Inline Translator Note ("编写译注") UI
+   ============================================================ */
+.wb-note-mode-bar {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 22%, var(--hairline));
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.wb-note-mode-inner {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 7px 24px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.wb-note-mode-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.wb-shell.is-note-mode .wb-trans-view,
+.wb-row.is-annotating .wb-trans-view {
+  cursor: text;
+}
+
+.wb-shell.is-note-mode .wb-row:hover .wb-col-trans {
+  background: rgba(160, 52, 37, 0.025);
+}
+
+.wb-row.is-annotating {
+  background: #FBF7F0;
+  content-visibility: visible;
+}
+
+.wb-row.is-annotating::before {
+  background: var(--accent);
+}
+
+.wb-note-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: super;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 5px;
+  margin: 0 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+  user-select: none;
+}
+
+.wb-note-pick-bar {
+  margin-top: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px dashed color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.wb-note-composer {
+  margin-top: 14px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-strong));
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  font-family: var(--font-sans);
+  box-shadow: 0 10px 28px -16px rgba(60, 40, 20, 0.24);
+}
+
+.wb-note-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px 8px 14px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.wb-note-composer-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.wb-note-composer-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.wb-note-pos-chip {
+  font-family: var(--font-serif);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 10px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-note-pos-preview {
+  font-family: var(--font-serif);
+  font-size: 13.5px;
+  line-height: 1.8;
+  color: var(--ink-secondary);
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+}
+
+.wb-note-composer-body {
+  padding: 12px 14px;
+}
+
+.wb-note-composer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.wb-note-phrase-input {
+  flex: 1;
+  min-width: 150px;
+  font-size: 13px;
+  padding: 6px 10px;
+}
+
+.wb-note-type-seg {
+  flex-shrink: 0;
+}
+
+.wb-note-textarea {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 14.5px;
+  line-height: 1.8;
+  padding: 9px 12px;
+  resize: vertical;
+  outline: none;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.wb-note-textarea:focus {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  background: var(--surface);
+}
+
+.wb-note-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.wb-sel-note-pop {
+  position: fixed;
+  z-index: 90;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #221E1B;
+  color: #FAF7F2;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 8px 22px -6px rgba(20, 15, 10, 0.45);
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.wb-sel-note-pop:hover {
+  background: var(--accent);
+  transform: translateY(-1px);
+}
+
+.wb-sel-note-plus {
+  font-size: 14px;
+  line-height: 1;
+}

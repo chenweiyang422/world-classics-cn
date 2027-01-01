@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS public.annotations (
   book_id BIGINT NOT NULL REFERENCES public.books(id) ON DELETE CASCADE,
   note_type TEXT NOT NULL DEFAULT 'allusion' CHECK (note_type IN ('allusion', 'translator_note', 'original_note')),
   term_phrase TEXT NOT NULL,
+  anchor_offset INTEGER,
   content TEXT NOT NULL,
   author_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
   author_name_snapshot TEXT NOT NULL DEFAULT '编辑部',
@@ -450,6 +451,11 @@ CREATE POLICY "annotations_contributor_insert" ON public.annotations
   FOR INSERT TO authenticated
   WITH CHECK (public.is_active_contributor() AND author_id = auth.uid());
 
+DROP POLICY IF EXISTS "annotations_owner_or_editor_delete" ON public.annotations;
+CREATE POLICY "annotations_owner_or_editor_delete" ON public.annotations
+  FOR DELETE TO authenticated
+  USING (author_id = auth.uid() OR public.is_reviewer_or_admin());
+
 -- 3.8 paragraph_comments 策略
 DROP POLICY IF EXISTS "comments_public_read" ON public.paragraph_comments;
 CREATE POLICY "comments_public_read" ON public.paragraph_comments
@@ -666,6 +672,7 @@ GRANT INSERT, UPDATE ON public.profiles, public.books, public.chapters, public.p
   public.revisions, public.glossary, public.annotations, public.paragraph_comments,
   public.difficulty_requests, public.errata_tickets TO authenticated;
 GRANT SELECT ON public.audit_logs TO authenticated;
+GRANT DELETE ON public.annotations TO authenticated;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
 
 REVOKE EXECUTE ON FUNCTION public.review_revision(BIGINT, TEXT, public.paragraph_status, TEXT) FROM PUBLIC;

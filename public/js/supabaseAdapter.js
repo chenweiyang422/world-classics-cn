@@ -1056,23 +1056,83 @@ export async function cloudApi(pathWithQuery, options = {}) {
     return { ok: true };
   }
 
-  const annotMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/annotations$/);
+  const annotMatch = pathname.match(/^\/api\/paragraphs\/(-?\d+)\/annotations$/);
   if (method === 'POST' && annotMatch) {
     const me = await getCurrentProfile();
-    if (!me) throw new Error('请先登录');
-    const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${annotMatch[1]}&select=book_id`);
-    await sbFetch('/rest/v1/annotations', {
+    if (!me) throw new Error('请先登录后再编写译注');
+    let pid = Number(annotMatch[1]);
+    let bookId = null;
+
+    if (pid < 0) {
+      const staticPara = staticParaLookup.get(pid);
+      if (!staticPara) throw new Error('未找到该段落，请刷新页面后重试');
+      if (me.role !== 'admin') {
+        throw new Error('本章节尚未同步至云端数据库，请联系管理员激活本章后即可编写译注');
+      }
+      bookId = staticPara.book_id;
+      let realChapterId = staticPara.chapter_id;
+      if (!realChapterId || realChapterId < 0) {
+        const insCh = await sbFetch('/rest/v1/chapters?on_conflict=book_id,chapter_index', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=representation',
+          body: {
+            book_id: bookId,
+            chapter_index: staticPara.chapter_index,
+            title: staticPara.chapter_title || `第 ${staticPara.chapter_index} 章`,
+            status: '待初校',
+          },
+        });
+        realChapterId = insCh?.[0]?.id;
+      }
+      if (!realChapterId) throw new Error('激活云端章节失败');
+      const insPara = await sbFetch('/rest/v1/paragraphs?on_conflict=chapter_id,para_index', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=representation',
+        body: {
+          book_id: bookId,
+          chapter_id: realChapterId,
+          para_index: staticPara.para_index,
+          anchor: staticPara.anchor || '',
+          original_text: staticPara.original_text || '',
+          ai_draft: staticPara.ai_draft || '',
+          current_translation: staticPara.current_translation || '',
+          status: staticPara.status || '待初校',
+          current_version: staticPara.current_version || 1,
+        },
+      });
+      pid = insPara?.[0]?.id;
+      if (!pid) throw new Error('激活云端段落失败');
+    } else {
+      const ps = await sbFetch(`/rest/v1/paragraphs?id=eq.${pid}&select=book_id`);
+      bookId = ps?.[0]?.book_id;
+    }
+
+    const allowedTypes = ['translator_note', 'allusion', 'original_note'];
+    const noteType = allowedTypes.includes(body.note_type) ? body.note_type : 'translator_note';
+    const rawOffset = body.anchor_offset;
+    const anchorOffset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : null;
+    const inserted = await sbFetch('/rest/v1/annotations', {
       method: 'POST',
+      prefer: 'return=representation',
       body: {
-        paragraph_id: Number(annotMatch[1]),
-        book_id: ps?.[0]?.book_id,
-        note_type: 'allusion',
-        term_phrase: body.term_phrase,
-        content: body.content,
+        paragraph_id: pid,
+        book_id: bookId,
+        note_type: noteType,
+        term_phrase: String(body.term_phrase || '').trim(),
+        anchor_offset: anchorOffset,
+        content: String(body.content || '').trim(),
         author_id: me.id,
         author_name_snapshot: me.display_name,
       },
     });
+    return { ok: true, id: inserted?.[0]?.id, paragraph_id: pid };
+  }
+
+  const delAnnotMatch = pathname.match(/^\/api\/annotations\/(\d+)$/);
+  if (method === 'DELETE' && delAnnotMatch) {
+    const me = await getCurrentProfile();
+    if (!me) throw new Error('请先登录');
+    await sbFetch(`/rest/v1/annotations?id=eq.${delAnnotMatch[1]}`, { method: 'DELETE' });
     return { ok: true };
   }
 

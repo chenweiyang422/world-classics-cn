@@ -209,6 +209,7 @@ function initSchema(db = getDb()) {
       book_id INTEGER NOT NULL,
       note_type TEXT NOT NULL DEFAULT 'allusion',
       term_phrase TEXT NOT NULL,
+      anchor_offset INTEGER,
       content TEXT NOT NULL,
       author_id INTEGER,
       status TEXT NOT NULL DEFAULT 'published',

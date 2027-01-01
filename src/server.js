@@ -1098,7 +1098,7 @@ ${bodyHtml}</body></html>`;
     return sendJson(res, 200, { upvotes: c ? c.upvotes : 0 });
   }
 
-  // --- Add Allusion / Background Note Card (4.3) ---
+  // --- Add Translator Note / Allusion / Original Note Card (4.3) ---
   const addAnnotMatch = pathname.match(/^\/api\/paragraphs\/(\d+)\/annotations$/);
   if (method === 'POST' && addAnnotMatch) {
     if (!requireRole(user, ['contributor', 'reviewer', 'admin'], res)) return;
@@ -1108,12 +1108,36 @@ ${bodyHtml}</body></html>`;
     const body = await readBody(req);
     const termPhrase = (body.term_phrase || '').trim();
     const content = (body.content || '').trim();
-    if (!termPhrase || !content) return sendError(res, 400, '请填写典故/词条名称与背景释义');
+    const allowedTypes = ['translator_note', 'allusion', 'original_note'];
+    const noteType = allowedTypes.includes(body.note_type) ? body.note_type : 'translator_note';
+    const rawOffset = body.anchor_offset;
+    const anchorOffset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : null;
+    if (!termPhrase || !content) return sendError(res, 400, '请填写锚点词句与译注正文');
+    // Ensure anchor_offset column exists on legacy local SQLite databases
+    try {
+      db.prepare(`SELECT anchor_offset FROM annotations LIMIT 1`).get();
+    } catch {
+      db.exec(`ALTER TABLE annotations ADD COLUMN anchor_offset INTEGER;`);
+    }
     const info = db
-      .prepare(`INSERT INTO annotations (paragraph_id, book_id, note_type, term_phrase, content, author_id, status) VALUES (?, ?, 'allusion', ?, ?, ?, 'published')`)
-      .run(paraId, para.book_id, termPhrase, content, user.id);
+      .prepare(`INSERT INTO annotations (paragraph_id, book_id, note_type, term_phrase, anchor_offset, content, author_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'published')`)
+      .run(paraId, para.book_id, noteType, termPhrase, anchorOffset, content, user.id);
     db.prepare(`UPDATE users SET glossary_contributions = glossary_contributions + 1, reputation_score = reputation_score + 10 WHERE id = ?`).run(user.id);
     return sendJson(res, 201, { id: Number(info.lastInsertRowid) });
+  }
+
+  // --- Delete Annotation (author or editor/admin) ---
+  const delAnnotMatch = pathname.match(/^\/api\/annotations\/(\d+)$/);
+  if (method === 'DELETE' && delAnnotMatch) {
+    if (!requireRole(user, ['contributor', 'reviewer', 'admin'], res)) return;
+    const annotId = Number(delAnnotMatch[1]);
+    const existing = db.prepare(`SELECT * FROM annotations WHERE id = ?`).get(annotId);
+    if (!existing) return sendError(res, 404, '未找到该译注');
+    if (existing.author_id !== user.id && !['reviewer', 'admin'].includes(user.role)) {
+      return sendError(res, 403, '仅译注作者或审校编辑可删除该译注');
+    }
+    db.prepare(`DELETE FROM annotations WHERE id = ?`).run(annotId);
+    return sendJson(res, 200, { ok: true });
   }
 
   // --- Glossary Management (4.3) ---
