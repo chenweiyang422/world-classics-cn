@@ -4,6 +4,22 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>世界名著校译工程 · AI 辅助初译与社区精校协作平台</title>
+  <style>
+    html.is-landing, html.is-landing body { background: #060607 !important; color: #faf6ee; overflow: hidden; }
+    html.is-landing .topbar { display: none !important; }
+    html.is-gallery, html.is-gallery body { background: #080809 !important; color: #f5efe6; }
+  </style>
+  <script>
+    (function () {
+      var h = (location.hash || '').replace(/^#\/?/, '').split('?')[0];
+      var seg = h.split('/').filter(Boolean)[0] || '';
+      if (!seg) {
+        document.documentElement.classList.add('is-landing');
+      } else if (seg === 'library' || seg === 'book') {
+        document.documentElement.classList.add('is-gallery');
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>

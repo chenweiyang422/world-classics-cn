@@ -226,3 +226,59 @@ export function openModal(title, bodyHtml, opts = {}) {
   };
   return close;
 }
+
+// Smooth cross-theme route transition veil (dark bookshelf <-> warm paper reader)
+let veilSafetyTimer = null;
+
+export function getReaderPaperColor() {
+  const t = localStorage.getItem('reader_theme') || 'paper';
+  if (t === 'sepia') return '#F3EAD8';
+  if (t === 'night') return '#161618';
+  return '#FAF7F2';
+}
+
+export function isRouteVeilActive() {
+  const el = document.getElementById('route-veil');
+  return Boolean(el && el.classList.contains('is-visible'));
+}
+
+export function beginRouteVeil(color = '#FAF7F2') {
+  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  clearTimeout(veilSafetyTimer);
+  let el = document.getElementById('route-veil');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'route-veil';
+    el.className = 'route-veil';
+    el.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(el);
+  }
+  el.classList.remove('is-leaving');
+  el.style.backgroundColor = color;
+  if (reduce) {
+    el.classList.add('is-visible');
+    veilSafetyTimer = setTimeout(() => finishRouteVeil(), 2500);
+    return Promise.resolve();
+  }
+  // Force reflow so opacity transition always runs cleanly
+  void el.offsetWidth;
+  el.classList.add('is-visible');
+  veilSafetyTimer = setTimeout(() => finishRouteVeil(), 3200);
+  return new Promise((resolve) => setTimeout(resolve, 330));
+}
+
+export function finishRouteVeil() {
+  clearTimeout(veilSafetyTimer);
+  const el = document.getElementById('route-veil');
+  if (!el || el.classList.contains('is-leaving')) return;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (!el.isConnected) return;
+      el.classList.remove('is-visible');
+      el.classList.add('is-leaving');
+      setTimeout(() => {
+        if (el.isConnected && el.classList.contains('is-leaving')) el.remove();
+      }, 480);
+    });
+  });
+}

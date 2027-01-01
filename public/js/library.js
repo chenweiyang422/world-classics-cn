@@ -11,6 +11,10 @@ import {
   openModal,
   loadingHtml,
   isTypingTarget,
+  getReaderPaperColor,
+  beginRouteVeil,
+  isRouteVeilActive,
+  finishRouteVeil,
 } from './api.js';
 
 const CATEGORY_ORDER = ['哲学', '政治哲学', '美学与文艺理论', '政法', '经济', '历史地理'];
@@ -56,6 +60,10 @@ function getBookVisual(book, idx) {
 function shortAuthor(author = '') {
   const s = String(author || '').trim();
   if (s.length <= 4) return s;
+  // Prefer the surname (last segment of 伊曼努尔·康德 → 康德); fall back to the first segment
+  const parts = s.split(/[·・]/).map((x) => x.trim()).filter(Boolean);
+  const last = parts[parts.length - 1] || s;
+  if (last.length <= 5) return last;
   const first = s.split(/[·・,，\s]/)[0];
   return first.length <= 5 ? first : s.slice(0, 4);
 }
@@ -395,7 +403,21 @@ function openBookSpread(bookSummary, { coverRect = null, getCoverRect = null, on
 
       bindCloseBtns();
       modalRoot.querySelectorAll('[data-book-nav]').forEach((a) => {
-        a.addEventListener('click', () => {
+        a.addEventListener('click', async (ev) => {
+          const href = a.getAttribute('href') || '';
+          if (href.startsWith('#/read/')) {
+            ev.preventDefault();
+            if (closed) return;
+            closed = true;
+            clearTimeout(flipTimer);
+            clearTimeout(settleTimer);
+            document.removeEventListener('keydown', onKey);
+            overlay.classList.add('is-entering-reader');
+            await beginRouteVeil(getReaderPaperColor());
+            modalRoot.innerHTML = '';
+            location.hash = href;
+            return;
+          }
           closed = true;
           document.removeEventListener('keydown', onKey);
           modalRoot.innerHTML = '';
@@ -795,8 +817,10 @@ export async function renderLibrary(root, initialOpenSlug = null) {
     const groups = groupBooksByCategory(data.books);
     const bookBySlug = new Map(data.books.map((b) => [b.slug, b]));
 
+    const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
+
     root.innerHTML = `
-      <div class="shelf-grain" aria-hidden="true"></div>
+      <div class="gallery-backdrop" aria-hidden="true"></div>
       <div class="shelf-page">
         ${renderActiveStrip()}
         ${
@@ -825,7 +849,9 @@ export async function renderLibrary(root, initialOpenSlug = null) {
               <section class="shelf-tier" id="shelf-tier-${gi}" data-tier-idx="${gi}">
                 <div class="shelf-tier-head">
                   <div class="shelf-tier-label">
+                    <span class="shelf-tier-num">${ROMAN[gi] || gi + 1}</span>
                     <h2 class="shelf-tier-name">${esc(g.category)}</h2>
+                    <span class="shelf-tier-meta">${g.books.length} 部</span>
                   </div>
                   <div class="shelf-tier-arrows">
                     <button type="button" class="shelf-arrow-btn" data-tier-prev aria-label="上一卷">
@@ -1015,7 +1041,10 @@ export async function renderBookDetail(root, slug, queryParams) {
 }
 
 export async function renderReader(root, slug, chapterId) {
-  root.innerHTML = loadingHtml('正在翻开书页…');
+  const enteredViaVeil = isRouteVeilActive();
+  if (!enteredViaVeil) {
+    root.innerHTML = loadingHtml('正在翻开书页…');
+  }
 
   const READER_THEMES = [
     ['paper', '纸白'],
@@ -1144,7 +1173,7 @@ export async function renderReader(root, slug, chapterId) {
         <div class="subbar reader-subbar">
           <div class="subbar-inner">
             <div class="subbar-group subbar-group-main">
-              <a class="ghost-btn" href="#/book/${encodeURIComponent(book.slug)}" title="返回书目"><span aria-hidden="true">←</span><span class="ghost-btn-label">${esc(book.title)}</span></a>
+              <a class="ghost-btn" id="rd-back-book" href="#/book/${encodeURIComponent(book.slug)}" title="返回书目"><span aria-hidden="true">←</span><span class="ghost-btn-label">${esc(book.title)}</span></a>
               <span class="subbar-sep"></span>
               <button type="button" class="ghost-btn icon-only" id="rd-ch-prev" ${prevCh ? '' : 'disabled'} title="上一章 (←)" aria-label="上一章">‹</button>
               <select class="ghost-select" id="rd-chapter" aria-label="选择章节">
@@ -1320,6 +1349,15 @@ export async function renderReader(root, slug, chapterId) {
     `;
 
     // Event bindings
+    const rdBack = document.getElementById('rd-back-book');
+    if (rdBack) {
+      rdBack.onclick = async (ev) => {
+        ev.preventDefault();
+        const href = rdBack.getAttribute('href');
+        await beginRouteVeil('#080809');
+        location.hash = href;
+      };
+    }
     document.getElementById('rd-chapter').onchange = (e) => {
       location.hash = `#/read/${encodeURIComponent(book.slug)}/${e.target.value}`;
     };
@@ -1487,4 +1525,7 @@ export async function renderReader(root, slug, chapterId) {
   }
 
   await loadAndDraw();
+  const rdBody = document.getElementById('rd-body');
+  if (rdBody) rdBody.classList.add('is-reader-entering');
+  finishRouteVeil();
 }

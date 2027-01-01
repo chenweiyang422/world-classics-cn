@@ -1,4 +1,4 @@
-import { api, esc, state, roleLabel, toast, openModal, loadingHtml } from './api.js';
+import { api, esc, state, roleLabel, toast, openModal, loadingHtml, isRouteVeilActive, finishRouteVeil } from './api.js';
 import {
   isCloudMode,
   captureAuthRedirectFromHash,
@@ -58,10 +58,9 @@ function renderTopbar(currentRoute) {
   bar.innerHTML = `
     <div class="topbar-inner">
       <a class="brand" href="#/">
-        <span class="brand-seal">典</span>
         <span class="brand-text">
           <span class="brand-title">世界名著校译工程</span>
-          <span class="brand-sub">AI 初译 · 人类社区精校协作平台</span>
+          <span class="brand-sub">worldclassics</span>
         </span>
       </a>
 
@@ -341,7 +340,6 @@ function openCloudAuthModal(initialTab = 'login') {
     `
       <div class="auth-head">
         <div class="auth-head-brand">
-          <span class="brand-seal">典</span>
           <div>
             <div class="auth-title">世界名著校译工程</div>
             <div class="auth-sub">登录后可提交校译、批注与难点征集</div>
@@ -797,12 +795,16 @@ async function route() {
   const app = document.getElementById('app');
 
   const isLanding = !segments.length;
-  document.body.classList.toggle('is-landing', isLanding);
-  document.documentElement.style.setProperty('--topbar-h', isLanding ? '0px' : `${Math.round(document.getElementById('topbar')?.getBoundingClientRect().height || 56)}px`);
-
   const routeName = isLanding ? 'landing' : segments[0];
+  const isGallery = routeName === 'library' || routeName === 'book' || (!isLanding && !['read', 'workbench', 'glossary', 'tasks', 'contributors', 'governance'].includes(routeName));
+
+  document.documentElement.classList.toggle('is-landing', isLanding);
+  document.documentElement.classList.toggle('is-gallery', isGallery);
+  document.body.classList.toggle('is-landing', isLanding);
+  document.body.classList.toggle('is-gallery', isGallery);
   document.body.dataset.route = routeName;
-  if (!isLanding && !app.children.length) app.innerHTML = loadingHtml();
+  document.documentElement.style.setProperty('--topbar-h', isLanding ? '0px' : `${Math.round(document.getElementById('topbar')?.getBoundingClientRect().height || 56)}px`);
+  if (!isLanding && !app.children.length && !isRouteVeilActive()) app.innerHTML = loadingHtml();
 
   try {
     if (isLanding) {
@@ -856,6 +858,8 @@ async function route() {
     document.body.classList.remove('is-landing');
     renderTopbar('library');
     app.innerHTML = `<div class="container"><div class="panel empty-state"><h2>页面加载出错</h2><p>${esc(err.message)}</p><a class="btn mt-12" href="#/library">返回公共书库</a></div></div>`;
+  } finally {
+    finishRouteVeil();
   }
 }
 
