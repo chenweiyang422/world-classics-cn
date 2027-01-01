@@ -1158,7 +1158,8 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         return;
       }
       if (el.hasAttribute('data-open-login')) {
-        document.getElementById('open-account-btn')?.click();
+        if (typeof state.openAccountModal === 'function') state.openAccountModal('login');
+        else document.getElementById('open-account-btn')?.click();
         return;
       }
       if (el.dataset.openDiff) {

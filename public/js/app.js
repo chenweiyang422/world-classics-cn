@@ -34,7 +34,9 @@ function observeTopbarHeight() {
   const bar = document.getElementById('topbar');
   if (!bar) return;
   const apply = () => {
-    const h = document.body.classList.contains('is-landing') ? 0 : Math.round(bar.getBoundingClientRect().height);
+    const hidden =
+      document.body.classList.contains('is-landing') || document.body.classList.contains('is-focus-view');
+    const h = hidden ? 0 : Math.round(bar.getBoundingClientRect().height);
     document.documentElement.style.setProperty('--topbar-h', `${h}px`);
   };
   if ('ResizeObserver' in window) new ResizeObserver(apply).observe(bar);
@@ -796,14 +798,20 @@ async function route() {
 
   const isLanding = !segments.length;
   const routeName = isLanding ? 'landing' : segments[0];
+  const isFocusView = routeName === 'read' || routeName === 'workbench';
   const isGallery = routeName === 'library' || routeName === 'book' || (!isLanding && !['read', 'workbench', 'glossary', 'tasks', 'contributors', 'governance'].includes(routeName));
 
   document.documentElement.classList.toggle('is-landing', isLanding);
+  document.documentElement.classList.toggle('is-focus-view', isFocusView);
   document.documentElement.classList.toggle('is-gallery', isGallery);
   document.body.classList.toggle('is-landing', isLanding);
+  document.body.classList.toggle('is-focus-view', isFocusView);
   document.body.classList.toggle('is-gallery', isGallery);
   document.body.dataset.route = routeName;
-  document.documentElement.style.setProperty('--topbar-h', isLanding ? '0px' : `${Math.round(document.getElementById('topbar')?.getBoundingClientRect().height || 56)}px`);
+  document.documentElement.style.setProperty(
+    '--topbar-h',
+    isLanding || isFocusView ? '0px' : `${Math.round(document.getElementById('topbar')?.getBoundingClientRect().height || 56)}px`
+  );
   if (!isLanding && !app.children.length && !isRouteVeilActive()) app.innerHTML = loadingHtml();
 
   try {
@@ -825,11 +833,9 @@ async function route() {
       const { renderBookDetail } = await loadModule('library');
       await renderBookDetail(app, segments[1], queryParams);
     } else if (segments[0] === 'read' && segments[1] && segments[2]) {
-      renderTopbar('reader');
       const { renderReader } = await loadModule('library');
       await renderReader(app, segments[1], Number(segments[2]));
     } else if (segments[0] === 'workbench' && segments[1] && segments[2]) {
-      renderTopbar('workbench');
       const { renderWorkbench } = await loadModule('workbench');
       await renderWorkbench(app, segments[1], Number(segments[2]), queryParams);
     } else if (segments[0] === 'glossary') {
@@ -855,7 +861,8 @@ async function route() {
     }
   } catch (err) {
     console.error(err);
-    document.body.classList.remove('is-landing');
+    document.documentElement.classList.remove('is-landing', 'is-focus-view');
+    document.body.classList.remove('is-landing', 'is-focus-view');
     renderTopbar('library');
     app.innerHTML = `<div class="container"><div class="panel empty-state"><h2>页面加载出错</h2><p>${esc(err.message)}</p><a class="btn mt-12" href="#/library">返回公共书库</a></div></div>`;
   } finally {
@@ -864,6 +871,7 @@ async function route() {
 }
 
 async function bootstrap() {
+  state.openAccountModal = openAccountModal;
   const authRedirect = captureAuthRedirectFromHash();
   observeTopbarHeight();
   const [meRes, demoRes] = await Promise.all([

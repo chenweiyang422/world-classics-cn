@@ -3476,7 +3476,8 @@ body.is-landing {
   overflow: hidden;
 }
 
-body.is-landing .topbar {
+body.is-landing .topbar,
+body.is-focus-view .topbar {
   display: none !important;
 }
 
