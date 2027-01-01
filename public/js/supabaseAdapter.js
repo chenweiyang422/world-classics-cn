@@ -109,6 +109,11 @@ function getEnv() {
   };
 }
 
+const PROFILE_CACHE_KEY = 'worldclassics_profile_cache_v1';
+const REFRESH_LOCK_NAME = 'worldclassics_auth_refresh_lock_v1';
+const PROACTIVE_REFRESH_MARGIN_MS = 180_000; // refresh 3 minutes before 1h JWT expiry
+let proactiveTimer = null;
+
 function loadSession() {
   try {
     const raw = localStorage.getItem(SESSION_KEY);
@@ -118,9 +123,97 @@ function loadSession() {
   }
 }
 
+function loadCachedProfile() {
+  try {
+    const raw = localStorage.getItem(PROFILE_CACHE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedProfile(profile) {
+  try {
+    if (!profile) localStorage.removeItem(PROFILE_CACHE_KEY);
+    else localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(profile));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getJwtExpMs(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length < 2) return 0;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+    const payload = JSON.parse(atob(b64 + pad));
+    return typeof payload?.exp === 'number' ? payload.exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function scheduleProactiveRefresh() {
+  if (proactiveTimer) {
+    clearTimeout(proactiveTimer);
+    proactiveTimer = null;
+  }
+  if (!isCloudMode()) return;
+  const sess = loadSession();
+  if (!sess?.access_token || !sess?.refresh_token) return;
+  const expMs = getJwtExpMs(sess.access_token);
+  if (!expMs) return;
+  // Refresh 3 minutes before expiry (clamp to [10s, 55m] so timers stay well-behaved)
+  const delay = Math.max(10_000, Math.min(55 * 60_000, expMs - Date.now() - PROACTIVE_REFRESH_MARGIN_MS));
+  proactiveTimer = setTimeout(() => {
+    const cur = loadSession();
+    if (!cur?.refresh_token) return;
+    refreshAccessToken(cur.refresh_token, cur.access_token).then((status) => {
+      if (status === 'transient') {
+        // Retry once a minute later when network recovers without clearing session
+        proactiveTimer = setTimeout(() => scheduleProactiveRefresh(), 60_000);
+      } else if (status === 'ok') {
+        scheduleProactiveRefresh();
+      }
+    });
+  }, delay);
+}
+
 function saveSession(sess) {
-  if (!sess) localStorage.removeItem(SESSION_KEY);
-  else localStorage.setItem(SESSION_KEY, JSON.stringify(sess));
+  if (!sess) {
+    localStorage.removeItem(SESSION_KEY);
+    saveCachedProfile(null);
+    if (proactiveTimer) {
+      clearTimeout(proactiveTimer);
+      proactiveTimer = null;
+    }
+  } else {
+    localStorage.setItem(SESSION_KEY, JSON.stringify(sess));
+    scheduleProactiveRefresh();
+  }
+}
+
+// Keep multiple tabs synchronized and refresh promptly when returning to an idle tab
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === SESSION_KEY) {
+      clearReadCache();
+      scheduleProactiveRefresh();
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !isCloudMode()) return;
+    const sess = loadSession();
+    if (!sess?.access_token || !sess?.refresh_token) return;
+    const expMs = getJwtExpMs(sess.access_token);
+    if (expMs && Date.now() >= expMs - PROACTIVE_REFRESH_MARGIN_MS) {
+      refreshAccessToken(sess.refresh_token, sess.access_token).then(() => scheduleProactiveRefresh());
+    } else {
+      scheduleProactiveRefresh();
+    }
+  });
+  setTimeout(() => scheduleProactiveRefresh(), 1500);
 }
 
 export function translateAuthError(rawMsg = '', code = '') {
@@ -207,8 +300,28 @@ async function sbFetch(endpoint, opts = {}) {
 
 let refreshInFlight = null;
 
+async function withCrossTabRefreshLock(fn) {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request(REFRESH_LOCK_NAME, fn);
+  }
+  return fn();
+}
+
+async function ensureFreshTokenIfNeeded(endpoint) {
+  if (endpoint.includes('/auth/v1/token') || endpoint.includes('/auth/v1/logout')) return;
+  const sess = loadSession();
+  if (!sess?.access_token || !sess?.refresh_token) return;
+  const expMs = getJwtExpMs(sess.access_token);
+  if (expMs && Date.now() >= expMs - PROACTIVE_REFRESH_MARGIN_MS) {
+    await refreshAccessToken(sess.refresh_token, sess.access_token);
+  }
+}
+
 async function sbFetchRaw(endpoint, { method = 'GET', body, headers = {}, prefer } = {}, _retried = false) {
   const { url, anonKey } = getEnv();
+  if (!_retried) {
+    await ensureFreshTokenIfNeeded(endpoint);
+  }
   const sess = loadSession();
   const usedToken = sess?.access_token || '';
   const reqHeaders = {
@@ -241,17 +354,25 @@ async function sbFetchRaw(endpoint, { method = 'GET', body, headers = {}, prefer
   }
 
   if (!res.ok) {
-    // Handle expired token cleanly with single-flight refresh mutex so parallel requests never race & wipe session
+    // Handle expired token cleanly with single-flight + cross-tab lock; never clear session on transient network errors
     if (res.status === 401 && !_retried && sess?.refresh_token && !endpoint.includes('/auth/v1/token')) {
       const latest = loadSession();
       if (latest?.access_token && latest.access_token !== usedToken) {
         return sbFetchRaw(endpoint, { method, body, headers, prefer }, true);
       }
-      const refreshed = await refreshAccessToken(sess.refresh_token);
-      if (refreshed) return sbFetchRaw(endpoint, { method, body, headers, prefer }, true);
-      // Only clear session if no newer valid token was saved concurrently
-      const after = loadSession();
-      if (!after || after.access_token === usedToken) saveSession(null);
+      const refreshStatus = await refreshAccessToken(sess.refresh_token, usedToken);
+      if (refreshStatus === 'ok') {
+        return sbFetchRaw(endpoint, { method, body, headers, prefer }, true);
+      }
+      if (refreshStatus === 'invalid') {
+        const after = loadSession();
+        if (!after || after.access_token === usedToken) saveSession(null);
+      } else {
+        const netErr = new Error('网络或代理暂时波动，登录续期未完成，请稍后重试（登录状态已保留）');
+        netErr.status = 503;
+        netErr.transient = true;
+        throw netErr;
+      }
     }
     const rawMsg = json?.message || json?.error_description || json?.msg || json?.error || `云端请求失败 (${res.status})`;
     const errCode = json?.error_code || json?.code || '';
@@ -264,30 +385,69 @@ async function sbFetchRaw(endpoint, { method = 'GET', body, headers = {}, prefer
   return json;
 }
 
-async function refreshAccessToken(refreshToken) {
+/**
+ * Refresh access token with both in-tab single-flight dedupe and cross-tab Web Locks coordination.
+ * Returns:
+ *   'ok'        - refreshed cleanly (or another tab already refreshed it)
+ *   'invalid'   - server explicitly rejected refresh_token (400/401), safe to sign out
+ *   'transient' - offline / timeout / 5xx / 429; preserve local session!
+ */
+async function refreshAccessToken(refreshToken, staleAccessToken = '') {
   if (refreshInFlight) return refreshInFlight;
-  refreshInFlight = (async () => {
+  refreshInFlight = withCrossTabRefreshLock(async () => {
     try {
+      // Another tab may have already rotated tokens while we waited for the lock
+      const latest = loadSession();
+      if (
+        latest?.access_token &&
+        ((staleAccessToken && latest.access_token !== staleAccessToken) ||
+          (refreshToken && latest.refresh_token && latest.refresh_token !== refreshToken))
+      ) {
+        const expMs = getJwtExpMs(latest.access_token);
+        if (!expMs || Date.now() < expMs - 30_000) {
+          clearReadCache();
+          return 'ok';
+        }
+      }
+      const tokenToUse = latest?.refresh_token || refreshToken;
+      if (!tokenToUse) return 'invalid';
+
       const { url, anonKey } = getEnv();
       const res = await fetch(`${url}/auth/v1/token?grant_type=refresh_token`, {
         method: 'POST',
         headers: { apikey: anonKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
+        body: JSON.stringify({ refresh_token: tokenToUse }),
       });
-      if (!res.ok) return false;
-      const data = await res.json();
-      if (data.access_token) {
-        saveSession({ access_token: data.access_token, refresh_token: data.refresh_token || refreshToken, saved_at: Date.now() });
-        clearReadCache();
-        return true;
+      if (!res.ok) {
+        // Re-check localStorage in case another tab completed rotation right before our response arrived
+        const after = loadSession();
+        if (after?.access_token && staleAccessToken && after.access_token !== staleAccessToken) {
+          clearReadCache();
+          return 'ok';
+        }
+        // Only treat explicit 400/401/403 from GoTrue as revoked/expired refresh token
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          return 'invalid';
+        }
+        return 'transient';
       }
-      return false;
+      const data = await res.json();
+      if (data?.access_token) {
+        saveSession({
+          access_token: data.access_token,
+          refresh_token: data.refresh_token || tokenToUse,
+          saved_at: Date.now(),
+        });
+        clearReadCache();
+        return 'ok';
+      }
+      return 'transient';
     } catch {
-      return false;
-    } finally {
-      refreshInFlight = null;
+      return 'transient';
     }
-  })();
+  }).finally(() => {
+    refreshInFlight = null;
+  });
   return refreshInFlight;
 }
 
@@ -381,21 +541,28 @@ async function getCurrentProfile() {
     const authUser = await sbFetch('/auth/v1/user');
     if (!authUser?.id) return null;
     const rows = await sbFetch(`/rest/v1/profiles?id=eq.${authUser.id}&select=*`);
-    if (rows?.[0]) return mapProfile(rows[0]);
-    return {
-      id: authUser.id,
-      email: authUser.email,
-      display_name: authUser.email?.split('@')[0] || '译者',
-      role: 'contributor',
-      avatar_color: '#284664',
-      agreed_license: false,
-      reputation_score: 0,
-      is_throttled: false,
-      is_banned: false,
-    };
-  } catch {
-    saveSession(null);
-    return null;
+    const profile = rows?.[0]
+      ? mapProfile(rows[0])
+      : {
+          id: authUser.id,
+          email: authUser.email,
+          display_name: authUser.email?.split('@')[0] || '译者',
+          role: 'contributor',
+          avatar_color: '#284664',
+          agreed_license: false,
+          reputation_score: 0,
+          is_throttled: false,
+          is_banned: false,
+        };
+    saveCachedProfile(profile);
+    return profile;
+  } catch (err) {
+    // Only wipe local session when auth explicitly rejected credentials; preserve login on transient network errors
+    if (err?.status === 401 || err?.status === 403) {
+      saveSession(null);
+      return null;
+    }
+    return loadCachedProfile();
   }
 }
 
