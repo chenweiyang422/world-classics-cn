@@ -205,15 +205,18 @@ async function sbFetch(endpoint, opts = {}) {
   return p;
 }
 
-async function sbFetchRaw(endpoint, { method = 'GET', body, headers = {}, prefer } = {}) {
+let refreshInFlight = null;
+
+async function sbFetchRaw(endpoint, { method = 'GET', body, headers = {}, prefer } = {}, _retried = false) {
   const { url, anonKey } = getEnv();
   const sess = loadSession();
+  const usedToken = sess?.access_token || '';
   const reqHeaders = {
     apikey: anonKey,
     ...headers,
   };
-  if (sess?.access_token) {
-    reqHeaders.Authorization = `Bearer ${sess.access_token}`;
+  if (usedToken) {
+    reqHeaders.Authorization = `Bearer ${usedToken}`;
   } else if (anonKey.startsWith('eyJ')) {
     reqHeaders.Authorization = `Bearer ${anonKey}`;
   }
@@ -238,11 +241,17 @@ async function sbFetchRaw(endpoint, { method = 'GET', body, headers = {}, prefer
   }
 
   if (!res.ok) {
-    // Handle expired token cleanly
-    if (res.status === 401 && sess?.refresh_token && !endpoint.includes('/auth/v1/token')) {
+    // Handle expired token cleanly with single-flight refresh mutex so parallel requests never race & wipe session
+    if (res.status === 401 && !_retried && sess?.refresh_token && !endpoint.includes('/auth/v1/token')) {
+      const latest = loadSession();
+      if (latest?.access_token && latest.access_token !== usedToken) {
+        return sbFetchRaw(endpoint, { method, body, headers, prefer }, true);
+      }
       const refreshed = await refreshAccessToken(sess.refresh_token);
-      if (refreshed) return sbFetchRaw(endpoint, { method, body, headers, prefer });
-      saveSession(null);
+      if (refreshed) return sbFetchRaw(endpoint, { method, body, headers, prefer }, true);
+      // Only clear session if no newer valid token was saved concurrently
+      const after = loadSession();
+      if (!after || after.access_token === usedToken) saveSession(null);
     }
     const rawMsg = json?.message || json?.error_description || json?.msg || json?.error || `云端请求失败 (${res.status})`;
     const errCode = json?.error_code || json?.code || '';
@@ -256,23 +265,30 @@ async function sbFetchRaw(endpoint, { method = 'GET', body, headers = {}, prefer
 }
 
 async function refreshAccessToken(refreshToken) {
-  try {
-    const { url, anonKey } = getEnv();
-    const res = await fetch(`${url}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST',
-      headers: { apikey: anonKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-    });
-    if (!res.ok) return false;
-    const data = await res.json();
-    if (data.access_token) {
-      saveSession({ access_token: data.access_token, refresh_token: data.refresh_token || refreshToken, saved_at: Date.now() });
-      return true;
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      const { url, anonKey } = getEnv();
+      const res = await fetch(`${url}/auth/v1/token?grant_type=refresh_token`, {
+        method: 'POST',
+        headers: { apikey: anonKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (data.access_token) {
+        saveSession({ access_token: data.access_token, refresh_token: data.refresh_token || refreshToken, saved_at: Date.now() });
+        clearReadCache();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      refreshInFlight = null;
     }
-    return false;
-  } catch {
-    return false;
-  }
+  })();
+  return refreshInFlight;
 }
 
 // --- Client-side Diff & Glossary Consistency Helper (mirrors src/textUtils.js) ---

@@ -374,7 +374,7 @@ DROP POLICY IF EXISTS "paragraphs_anon_read_finalized" ON public.paragraphs;
 CREATE POLICY "paragraphs_anon_read_finalized" ON public.paragraphs
   FOR SELECT TO anon
   USING (
-    (status = '已定稿' OR (current_translation = '' AND ai_draft = ''))
+    (status IN ('已定稿', '已初校') OR (current_translation = '' AND ai_draft = ''))
     AND EXISTS (SELECT 1 FROM public.books b WHERE b.id = paragraphs.book_id AND b.is_published = TRUE)
   );
 
