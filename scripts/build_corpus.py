@@ -800,17 +800,300 @@ def align_by_anchors(cn_paras, orig_paras):
     return result
 
 
+def calibrate_book_geometry(pages):
+    """Estimate per-book left margin, body font height, and footnote font height from PDFKit lines."""
+    fn_re = re.compile(r"^\[\d+\]\s*【")
+    xs, body_hs, fn_hs = [], [], []
+    sample_pages = pages[3:min(len(pages), 35)] or pages
+    for pg in sample_pages:
+        h_pg = pg.get("height", 841.0)
+        for l in pg.get("lines") or []:
+            st = l["text"].strip()
+            if not st:
+                continue
+            if fn_re.match(st):
+                fn_hs.append(l["h"])
+            elif len(st) >= 22 and 90 < l["y"] < h_pg - 70 and not st.startswith("["):
+                xs.append(l["x"])
+                body_hs.append(l["h"])
+    left_x = sorted(xs)[max(0, int(len(xs) * 0.1))] if xs else 70.9
+    body_h = sorted(body_hs)[len(body_hs) // 2] if body_hs else 16.8
+    fn_h = sorted(fn_hs)[len(fn_hs) // 2] if fn_hs else body_h * 0.85
+    return left_x, body_h, fn_h
+
+
+def pages_to_paragraphs_geom(page_objs, book_title, chapter_title, left_x, body_h, fn_h):
+    """Reconstruct exact natural paragraphs and footnotes using PDFKit (x, y, h) line geometry."""
+    fn_tag_re = re.compile(r"^\[(\d+)\]\s*(【[^】]{1,14}】.*)$")
+    fn_any_re = re.compile(r"^\[(\d+)\]\s+(.+)$")
+    page_num_re = re.compile(r"^(\d+|[ivxlcdm]+)$", re.I)
+
+    # Footnote threshold sits strictly between footnote height and body height (and below block-quote height)
+    fn_thresh = min(fn_h + 0.45, body_h - 0.65)
+    indent_x = left_x + 12.0
+    bq_h_max = body_h - 0.65
+    clean_bt = re.sub(r"\s+", "", book_title.replace("《", "").replace("》", ""))
+    ch_ns = re.sub(r"\s+", "", chapter_title)
+
+    paras = []
+    all_footnotes = {}
+    cur = ""
+    prev_was_bq = False
+    open_fn_key = None  # key of footnote continuing across page break
+
+    def flush():
+        nonlocal cur
+        t = cur.strip()
+        if t:
+            paras.append(t)
+        cur = ""
+
+    for idx_pg, pg in enumerate(page_objs):
+        pg_num = pg["page"]
+        pg_h = pg.get("height", 841.0)
+        lines = pg.get("lines") or []
+        in_fn = False
+        cur_fn_num = None
+        seen_body = (idx_pg > 0)
+        prev_y = None
+        prev_body_y = None
+
+        # Compute typical body line step for this page
+        steps = []
+        for a, b in zip(lines, lines[1:]):
+            dy = a["y"] - b["y"]
+            if 10.0 < dy < 26.0 and a["h"] >= body_h - 0.5 and b["h"] >= body_h - 0.5:
+                steps.append(dy)
+        line_step = sorted(steps)[len(steps) // 2] if steps else (body_h * 1.15)
+        big_gap_thresh = max(line_step * 1.38, body_h * 1.55)
+
+        for idx_ln, ln in enumerate(lines):
+            st = ln["text"].strip()
+            if not st:
+                continue
+            x, y, h = ln["x"], ln["y"], ln["h"]
+
+            # 1. Drop running header at very top of page
+            st_ns = re.sub(r"\s+", "", st)
+            if y >= pg_h - 65.0 and (
+                h <= body_h * 0.92
+                or st_ns == f"《{clean_bt}》"
+                or st_ns == clean_bt
+                or st_ns == ch_ns
+                or (3 <= len(st_ns) <= 44 and (st_ns in ch_ns or ch_ns.startswith(st_ns)))
+            ):
+                continue
+
+            # 2. Drop bottom page number
+            if y <= 55.0 and page_num_re.match(st):
+                continue
+
+            # 3. Drop chapter title / English subtitle at top of chapter opening page
+            if idx_pg == 0 and not seen_body:
+                is_title_like = (
+                    h >= body_h * 1.08
+                    or st_ns == ch_ns
+                    or (len(st_ns) < 36 and st_ns in ch_ns)
+                    or (y > pg_h * 0.72 and not re.search(r"[\u4e00-\u9fa5]", st))
+                )
+                if is_title_like:
+                    continue
+
+            # 4. Footnote zone detection (explicit [n] 【...】 OR smaller footnote font below body)
+            m_tag = fn_tag_re.match(st)
+            m_any = fn_any_re.match(st) if in_fn else None
+            is_smaller_fn = (
+                seen_body
+                and h <= fn_thresh
+                and (
+                    in_fn
+                    or (prev_body_y is not None and (prev_body_y - y) >= line_step * 1.15)
+                    or (y < pg_h * 0.45 and open_fn_key is not None)
+                )
+            )
+
+            if m_tag:
+                in_fn = True
+                cur_fn_num = m_tag.group(1)
+                norm_fn = re.sub(
+                    r"【\s*([^】]+?)\s*】",
+                    lambda mm: "【" + re.sub(r"\s+", "", mm.group(1)) + "】",
+                    m_tag.group(2).strip(),
+                    count=1,
+                )
+                all_footnotes[f"{pg_num}:{cur_fn_num}"] = (cur_fn_num, norm_fn)
+                all_footnotes[cur_fn_num] = norm_fn
+                open_fn_key = cur_fn_num
+                continue
+            elif m_any:
+                cur_fn_num = m_any.group(1)
+                val = m_any.group(2).strip()
+                all_footnotes[f"{pg_num}:{cur_fn_num}"] = (cur_fn_num, val)
+                all_footnotes[cur_fn_num] = val
+                open_fn_key = cur_fn_num
+                continue
+            elif in_fn or is_smaller_fn:
+                in_fn = True
+                target_k = cur_fn_num or open_fn_key
+                if target_k and target_k in all_footnotes and isinstance(all_footnotes[target_k], str):
+                    all_footnotes[target_k] = smart_join_cn(all_footnotes[target_k], st)
+                continue
+
+            # 5. Body text line
+            seen_body = True
+            # Attach stray 1-2 char punctuation lines
+            if cur and len(st) <= 2 and all(ch in "。？！…」』”：；，、.,!?;:）)" for ch in st):
+                cur = cur.rstrip() + st
+                prev_y = y
+                prev_body_y = y
+                continue
+
+            # Merge epigraph attribution (e.g. "——阿克顿勋爵[2]", right-indented) onto preceding epigraph & flush
+            if st.startswith("——") and len(st) <= 44 and x >= left_x + 55.0 and len(cur) <= 240:
+                cur = (cur.rstrip() + " " + st).strip()
+                flush()
+                prev_y = y
+                prev_body_y = y
+                prev_was_bq = False
+                continue
+
+            is_big_gap = (prev_y is not None and (prev_y - y) >= big_gap_thresh)
+            # Block quote lines stay indented at ~left_x+24pt across ALL lines, usually slightly smaller font
+            # (or occasionally raised by a superscript like [10] while continuing prev_was_bq without a big gap)
+            is_bq_line = (
+                x >= indent_x
+                and (
+                    (h <= bq_h_max and h > fn_thresh)
+                    or (prev_was_bq and not is_big_gap and y < pg_h - 80)
+                )
+            )
+            is_normal_indent = (x >= indent_x and not is_bq_line)
+
+            if not cur:
+                cur = st
+            elif is_normal_indent or is_big_gap or (is_bq_line != prev_was_bq):
+                flush()
+                cur = st
+            else:
+                cur = smart_join_cn(cur, st)
+
+            prev_y = y
+            prev_body_y = y
+            prev_was_bq = is_bq_line
+
+        # Check if footnote at end of page is complete
+        if open_fn_key and open_fn_key in all_footnotes and isinstance(all_footnotes[open_fn_key], str):
+            fv = all_footnotes[open_fn_key].strip()
+            if fv and fv[-1] in set("。？！…」』”〕】.)") and fv.count("〔") <= fv.count("〕"):
+                open_fn_key = None
+
+    flush()
+
+    # Attach footnotes referenced as [n] in each paragraph
+    attached = []
+    for p in paras:
+        refs = re.findall(r"\[(\d+)\]", p)
+        p_fns = []
+        seen = set()
+        for r in refs:
+            if r not in seen and r in all_footnotes and isinstance(all_footnotes[r], str):
+                seen.add(r)
+                p_fns.append({"num": int(r), "text": all_footnotes[r]})
+        attached.append({"text": p, "footnotes": p_fns})
+    return attached
+
+
 def align_proportional(cn_paras, orig_paras):
-    """Proportionally align original paragraphs to Chinese paragraphs by cumulative character share."""
+    """Align original paragraphs to Chinese paragraphs using Gale-Church DP length matching (fallback to proportional)."""
     n_cn = len(cn_paras)
     if n_cn == 0:
         return []
     if not orig_paras:
         return [""] * n_cn
     if len(orig_paras) == n_cn:
-        return orig_paras
+        return list(orig_paras)
 
-    # If fewer original paragraphs than Chinese paragraphs, split long original paragraphs into sentences
+    n_orig = len(orig_paras)
+    # Use Gale-Church DP monotonic alignment (1-1, 1-2, 2-1, 1-3, 3-1) when counts are reasonably close
+    if n_cn <= 140 and n_orig <= 180 and abs(n_cn - n_orig) <= max(20, int(max(n_cn, n_orig) * 0.5)):
+        cn_lens = [max(12, len(p["text"])) for p in cn_paras]
+        orig_lens = [max(12, len(o)) for o in orig_paras]
+        ratio = sum(cn_lens) / max(1, sum(orig_lens))
+
+        def match_cost(lc, lo, dc, do):
+            expected_c = lo * ratio
+            diff = abs(lc - expected_c)
+            norm = diff / max(20.0, (expected_c ** 0.5) * 4.0)
+            # Mild prior penalty for non-1:1 beads so 1:1 is preferred when lengths agree
+            bead_pen = 0.0 if (dc == 1 and do == 1) else (0.45 if dc + do == 3 else 1.1)
+            return norm * norm + bead_pen
+
+        INF = 1e18
+        dp = [[INF] * (n_orig + 1) for _ in range(n_cn + 1)]
+        back = [[None] * (n_orig + 1) for _ in range(n_cn + 1)]
+        dp[0][0] = 0.0
+        beads = [(1, 1), (1, 2), (2, 1), (1, 3), (3, 1)]
+
+        for i in range(n_cn + 1):
+            for j in range(n_orig + 1):
+                cur_c = dp[i][j]
+                if cur_c >= INF:
+                    continue
+                for dc, do in beads:
+                    ni, nj = i + dc, j + do
+                    if ni <= n_cn and nj <= n_orig:
+                        lc = sum(cn_lens[i:ni])
+                        lo = sum(orig_lens[j:nj])
+                        nc = cur_c + match_cost(lc, lo, dc, do)
+                        if nc < dp[ni][nj]:
+                            dp[ni][nj] = nc
+                            back[ni][nj] = (i, j)
+
+        if dp[n_cn][n_orig] < INF:
+            path = []
+            ci, cj = n_cn, n_orig
+            while ci > 0 or cj > 0:
+                pi, pj = back[ci][cj]
+                path.append((pi, ci, pj, cj))
+                ci, cj = pi, pj
+            path.reverse()
+
+            result = [""] * n_cn
+            for pi, ci, pj, cj in path:
+                dc, do = ci - pi, cj - pj
+                joined_o = " ".join(orig_paras[pj:cj])
+                if dc == 1:
+                    result[pi] = joined_o
+                else:
+                    # Split joined_o across dc Chinese paragraphs at sentence boundaries by relative CN length
+                    sents = [s.strip() for s in re.split(r"(?<=[.?!;·])\s+", joined_o) if s.strip()]
+                    if len(sents) >= dc:
+                        sub_cn_lens = cn_lens[pi:ci]
+                        sub_tot_c = sum(sub_cn_lens)
+                        s_lens = [max(5, len(s)) for s in sents]
+                        s_tot = sum(s_lens)
+                        buckets = [[] for _ in range(dc)]
+                        bounds = []
+                        ca = 0
+                        for l in sub_cn_lens:
+                            ca += l
+                            bounds.append(ca / sub_tot_c)
+                        ptr = 0
+                        sa = 0
+                        for s_txt, sl in zip(sents, s_lens):
+                            mid = (sa + sl * 0.5) / s_tot
+                            sa += sl
+                            while ptr < dc - 1 and mid > bounds[ptr]:
+                                ptr += 1
+                            buckets[ptr].append(s_txt)
+                        for k in range(dc):
+                            result[pi + k] = " ".join(buckets[k]) if buckets[k] else joined_o
+                    else:
+                        for k in range(dc):
+                            result[pi + k] = joined_o
+            return result
+
+    # Fallback: proportional alignment for large count mismatches (e.g. dialogue-heavy Greek texts)
     work_orig = list(orig_paras)
     if len(work_orig) < n_cn:
         expanded = []
@@ -1067,11 +1350,26 @@ def main():
         for sec in epub_sections:
             all_orig_paras.extend(sec["paragraphs"])
 
+        # Calibrate PDFKit line geometry once per book; only use indent-based geom parser on PDFs that actually indent paragraphs
+        has_lines = bool(pages and any(p.get("lines") for p in pages[:5]))
+        left_x, body_h, fn_h = calibrate_book_geometry(pages) if has_lines else (70.9, 16.8, 14.0)
+        indent_hits = sum(
+            1
+            for pg in pages[3:min(len(pages), 20)]
+            for l in (pg.get("lines") or [])
+            if abs(l["x"] - (left_x + 24.0)) <= 4.0 and l["h"] >= body_h - 0.5 and 80 < l["y"] < pg.get("height", 841.0) - 70
+        )
+        use_geom = has_lines and meta["anchor_mode"] == "proportional" and indent_hits >= 25
+
         # Parse all chapters' Chinese paragraphs first
         cn_chapters = []
         for ch_idx, ch in enumerate(chapters_spec):
-            pg_blocks = [(p["page"], p["text"]) for p in pages if ch["start_page"] <= p["page"] <= ch["end_page"]]
-            parsed_paras = pages_to_paragraphs(pg_blocks, meta["title"], ch["title"])
+            if use_geom:
+                pg_objs = [p for p in pages if ch["start_page"] <= p["page"] <= ch["end_page"]]
+                parsed_paras = pages_to_paragraphs_geom(pg_objs, meta["title"], ch["title"], left_x, body_h, fn_h)
+            else:
+                pg_blocks = [(p["page"], p["text"]) for p in pages if ch["start_page"] <= p["page"] <= ch["end_page"]]
+                parsed_paras = pages_to_paragraphs(pg_blocks, meta["title"], ch["title"])
             if not parsed_paras:
                 continue
             cn_chapters.append({
