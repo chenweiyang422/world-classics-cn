@@ -799,7 +799,7 @@ async function route() {
   const isLanding = !segments.length;
   const routeName = isLanding ? 'landing' : segments[0];
   const isFocusView = routeName === 'read' || routeName === 'workbench';
-  const isGallery = routeName === 'library' || routeName === 'book' || (!isLanding && !['read', 'workbench', 'glossary', 'tasks', 'contributors', 'governance'].includes(routeName));
+  const isGallery = !isLanding && !isFocusView;
 
   document.documentElement.classList.toggle('is-landing', isLanding);
   document.documentElement.classList.toggle('is-focus-view', isFocusView);

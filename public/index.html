@@ -15,7 +15,7 @@
       var seg = h.split('/').filter(Boolean)[0] || '';
       if (!seg) {
         document.documentElement.classList.add('is-landing');
-      } else if (seg === 'library' || seg === 'book') {
+      } else if (seg !== 'read' && seg !== 'workbench') {
         document.documentElement.classList.add('is-gallery');
       }
     })();

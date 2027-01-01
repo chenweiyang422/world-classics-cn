@@ -4998,6 +4998,265 @@ body.is-gallery .shelf-tier-meta { color: rgba(243, 238, 228, 0.42); }
 }
 
 /* ============================================================
+   Night Gallery — Unified Dark Theme for Community Pages
+   (难点征集 / 术语表 / 贡献与信誉榜 / 治理台)
+   ============================================================ */
+body.is-gallery {
+  background:
+    radial-gradient(ellipse 70% 38% at 50% -4%, rgba(255, 244, 222, 0.075) 0%, rgba(255, 244, 222, 0) 68%),
+    linear-gradient(180deg, #0E0E0F 0%, #0A0A0B 55%, #070708 100%);
+  background-attachment: fixed;
+}
+
+body.is-gallery .app-main .page-kicker {
+  color: var(--gold);
+  letter-spacing: 0.16em;
+}
+
+body.is-gallery .app-main .page-title {
+  color: #FAF6EE;
+  font-weight: 500;
+}
+
+body.is-gallery .app-main .page-desc {
+  color: var(--ink-muted);
+}
+
+body.is-gallery .app-main .panel {
+  background: rgba(20, 19, 18, 0.84);
+  border-color: rgba(250, 246, 238, 0.1);
+  box-shadow: 0 18px 44px -24px rgba(0, 0, 0, 0.78);
+}
+
+body.is-gallery .app-main .panel.risk-card {
+  border-color: rgba(214, 102, 86, 0.42);
+  background: rgba(42, 20, 18, 0.56);
+}
+
+body.is-gallery .app-main .subcard,
+body.is-gallery .app-main .wb-clean-item {
+  background: rgba(250, 246, 238, 0.035);
+  border-color: rgba(250, 246, 238, 0.09);
+}
+
+body.is-gallery .app-main .textarea {
+  background: rgba(250, 246, 238, 0.05);
+  color: var(--ink);
+  border-color: rgba(250, 246, 238, 0.16);
+}
+
+body.is-gallery .app-main .textarea:focus {
+  border-color: rgba(201, 174, 124, 0.6);
+  box-shadow: var(--focus-ring);
+}
+
+body.is-gallery .app-main .filter-bar {
+  background: rgba(20, 19, 18, 0.72);
+  border-color: rgba(250, 246, 238, 0.1);
+}
+
+body.is-gallery .app-main .tabs {
+  border-bottom-color: rgba(250, 246, 238, 0.1);
+}
+
+body.is-gallery .app-main .tab-btn {
+  color: var(--ink-muted);
+}
+
+body.is-gallery .app-main .tab-btn:hover {
+  color: var(--ink);
+}
+
+body.is-gallery .app-main .tab-btn.active {
+  color: #FAF6EE;
+  border-bottom-color: var(--gold);
+}
+
+/* Badges & chips in dark gallery */
+body.is-gallery .app-main .badge-neutral,
+body.is-gallery .app-main .anchor-chip,
+body.is-gallery .app-main .gl-count-pill,
+body.is-gallery .app-main .gl-pos-tag,
+body.is-gallery .app-main .gl-alt-pill {
+  background: rgba(250, 246, 238, 0.07);
+  color: var(--ink-secondary);
+  border-color: rgba(250, 246, 238, 0.14);
+}
+
+body.is-gallery .app-main .badge-已定稿 {
+  background: rgba(74, 152, 110, 0.18);
+  color: #8FD4AE;
+  border-color: rgba(110, 196, 148, 0.28);
+}
+
+body.is-gallery .app-main .badge-已初校,
+body.is-gallery .app-main .badge-复核 {
+  background: rgba(102, 148, 198, 0.18);
+  color: #A2C7EE;
+  border-color: rgba(130, 176, 224, 0.28);
+}
+
+body.is-gallery .app-main .badge-术语待定,
+body.is-gallery .app-main .badge-争议中 {
+  background: rgba(201, 162, 86, 0.18);
+  color: #E6C785;
+  border-color: rgba(201, 162, 86, 0.3);
+}
+
+body.is-gallery .app-main .badge-risk {
+  background: rgba(214, 92, 76, 0.2);
+  color: #F0A196;
+  border-color: rgba(214, 92, 76, 0.34);
+}
+
+body.is-gallery .app-main .badge-仅原文 {
+  background: rgba(250, 246, 238, 0.08);
+  color: rgba(243, 238, 228, 0.72);
+  border-color: rgba(250, 246, 238, 0.14);
+}
+
+/* Semantic buttons in dark gallery */
+body.is-gallery .app-main .btn-indigo {
+  background: rgba(102, 148, 198, 0.18);
+  border-color: rgba(130, 176, 224, 0.36);
+  color: #C7DFF6;
+}
+
+body.is-gallery .app-main .btn-indigo:hover:not(:disabled) {
+  background: rgba(102, 148, 198, 0.28);
+  border-color: rgba(162, 199, 238, 0.55);
+  color: #FFFFFF;
+}
+
+body.is-gallery .app-main .btn-sage {
+  background: rgba(74, 152, 110, 0.18);
+  border-color: rgba(110, 196, 148, 0.36);
+  color: #A8E0C0;
+}
+
+body.is-gallery .app-main .btn-sage:hover:not(:disabled) {
+  background: rgba(74, 152, 110, 0.28);
+  border-color: rgba(143, 212, 174, 0.55);
+  color: #FFFFFF;
+}
+
+body.is-gallery .app-main .btn-danger-outline {
+  background: rgba(214, 92, 76, 0.12);
+  border-color: rgba(214, 92, 76, 0.38);
+  color: #F0A196;
+}
+
+body.is-gallery .app-main .btn-danger-outline:hover:not(:disabled) {
+  background: rgba(214, 92, 76, 0.24);
+  border-color: rgba(240, 161, 150, 0.6);
+  color: #FFFFFF;
+}
+
+/* Alerts & diff box in dark gallery */
+body.is-gallery .app-main .alert-info {
+  background: rgba(201, 174, 124, 0.09);
+  border-color: rgba(201, 174, 124, 0.26);
+  color: #E6D8BC;
+}
+
+body.is-gallery .app-main .alert-danger {
+  background: rgba(214, 92, 76, 0.14);
+  border-color: rgba(214, 92, 76, 0.34);
+  color: #F4B4AB;
+}
+
+body.is-gallery .app-main .diff-box {
+  background: rgba(250, 246, 238, 0.035);
+  border-color: rgba(250, 246, 238, 0.1);
+}
+
+/* Glossary academic table & category chips in dark gallery */
+body.is-gallery .app-main .gl-cat-chip {
+  background: rgba(250, 246, 238, 0.04);
+  border-color: rgba(250, 246, 238, 0.14);
+  color: var(--ink-secondary);
+}
+
+body.is-gallery .app-main .gl-cat-chip:hover {
+  background: rgba(250, 246, 238, 0.09);
+  border-color: rgba(250, 246, 238, 0.28);
+  color: #FAF6EE;
+}
+
+body.is-gallery .app-main .gl-cat-chip.active {
+  background: rgba(201, 174, 124, 0.14);
+  border-color: rgba(201, 174, 124, 0.55);
+  color: #FAF6EE;
+}
+
+body.is-gallery .app-main .gl-cat-chip.active .gl-cat-count {
+  color: var(--gold);
+}
+
+body.is-gallery .app-main .glossary-table-wrap {
+  background: rgba(20, 19, 18, 0.86);
+  border-color: rgba(250, 246, 238, 0.11);
+  box-shadow: 0 20px 50px -28px rgba(0, 0, 0, 0.82);
+}
+
+body.is-gallery .app-main .glossary-table thead th,
+body.is-gallery .app-main .data-table thead th {
+  background: rgba(250, 246, 238, 0.04);
+  color: var(--ink-muted);
+  border-bottom-color: rgba(250, 246, 238, 0.12);
+}
+
+body.is-gallery .app-main .glossary-table tbody td,
+body.is-gallery .app-main .data-table tbody td {
+  border-bottom-color: rgba(250, 246, 238, 0.07);
+  color: var(--ink-secondary);
+}
+
+body.is-gallery .app-main .glossary-table tbody tr:nth-child(even),
+body.is-gallery .app-main .data-table tbody tr:nth-child(even) {
+  background: rgba(250, 246, 238, 0.024);
+}
+
+body.is-gallery .app-main .glossary-table tbody tr:hover,
+body.is-gallery .app-main .data-table tbody tr:hover {
+  background: rgba(250, 246, 238, 0.055);
+}
+
+body.is-gallery .app-main .gl-orig-term {
+  color: #FAF6EE;
+}
+
+body.is-gallery .app-main .gl-std-trans {
+  color: var(--gold);
+}
+
+body.is-gallery .app-main .gl-sort-btn {
+  color: var(--ink-muted);
+}
+
+body.is-gallery .app-main .gl-sort-btn:hover,
+body.is-gallery .app-main .gl-sort-btn.sorted {
+  color: var(--gold);
+}
+
+body.is-gallery .app-main .gl-lock-state.locked {
+  color: #8FD4AE;
+}
+
+body.is-gallery .app-main .gl-lock-state.pending {
+  color: #E6C785;
+}
+
+body.is-gallery .app-main a:not(.btn):not(.nav-link):not(.brand):not(.user-pill) {
+  color: var(--gold);
+}
+
+body.is-gallery .app-main code {
+  background: rgba(250, 246, 238, 0.08);
+  color: #E8DCC4;
+}
+
+/* ============================================================
    Collapsible Inline Translator Note ("编写译注") UI
    ============================================================ */
 .wb-note-mode-bar {
