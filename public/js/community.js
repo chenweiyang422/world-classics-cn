@@ -659,7 +659,58 @@ export async function renderGlossary(root, slugParam) {
 // 2. Translation Difficulty Solicitation Plaza (翻译难点公开征集广场)
 // ============================================================
 export async function renderMicroTasks(root, queryParams) {
-  root.innerHTML = loadingHtml('正在加载难点征集广场…');
+  const ATHENS_IMG =
+    'https://commons.wikimedia.org/wiki/Special:FilePath/%22The_School_of_Athens%22_by_Raffaello_Sanzio_da_Urbino.jpg?width=1600';
+
+  root.innerHTML = `
+    <div class="tasks-athens-stage" aria-hidden="true">
+      <div class="tasks-athens-plane" id="tasks-athens-plane">
+        <img class="tasks-athens-img" id="tasks-athens-img" src="${ATHENS_IMG}" alt="" loading="eager" decoding="async" referrerpolicy="no-referrer" />
+      </div>
+      <div class="tasks-athens-vignette"></div>
+    </div>
+    <div class="tasks-foreground" id="tasks-foreground">${loadingHtml('正在加载难点征集广场…')}</div>
+  `;
+
+  const fg = document.getElementById('tasks-foreground');
+  const plane = document.getElementById('tasks-athens-plane');
+  const img = document.getElementById('tasks-athens-img');
+  if (img) {
+    const revealImg = () => img.classList.add('is-loaded');
+    if (img.complete && img.naturalWidth > 0) revealImg();
+    else img.addEventListener('load', revealImg, { once: true });
+  }
+
+  // Subtle 3D architectural perspective breathing + pointer parallax
+  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let rafId = 0;
+  let tx = 0;
+  let ty = 0;
+  let cx = 0;
+  let cy = 0;
+  const onMove = (e) => {
+    tx = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
+    ty = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+  };
+  if (!reduce && plane) {
+    window.addEventListener('pointermove', onMove, { passive: true });
+    const tick = () => {
+      cx += (tx - cx) * 0.045;
+      cy += (ty - cy) * 0.045;
+      const rx = 7.5 - cy * 1.6;
+      const ry = cx * 2.5;
+      const shiftX = -cx * 12;
+      const shiftY = -cy * 7;
+      plane.style.transform = `translate3d(${shiftX.toFixed(2)}px, ${shiftY.toFixed(2)}px, -165px) rotateX(${rx.toFixed(3)}deg) rotateY(${ry.toFixed(3)}deg) scale(1.18)`;
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+  }
+  state.routeCleanup = () => {
+    if (rafId) cancelAnimationFrame(rafId);
+    window.removeEventListener('pointermove', onMove);
+  };
+
   const books = (await api('/api/books')).books;
   const DIFF_TYPES = ['疑难句译法', '核心术语', '语体与修辞', '典故考据', '底本异文'];
   const filters = {
@@ -673,7 +724,7 @@ export async function renderMicroTasks(root, queryParams) {
     for (const [k, v] of Object.entries(filters)) if (v) qs.set(k, v);
     const { tasks } = await api(`/api/micro-tasks?${qs.toString()}`);
 
-    root.innerHTML = `
+    fg.innerHTML = `
       <div class="container">
         <div class="page-head">
           <div class="page-head-text">

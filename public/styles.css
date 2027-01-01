@@ -5257,6 +5257,104 @@ body.is-gallery .app-main code {
 }
 
 /* ============================================================
+   Tasks Page — School of Athens 3D Perspective Backdrop
+   ============================================================ */
+.tasks-athens-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  perspective: 1050px;
+  perspective-origin: 50% 44%;
+  background: #080809;
+}
+
+.tasks-athens-plane {
+  position: relative;
+  width: min(1720px, 118vw);
+  aspect-ratio: 1.48 / 1;
+  transform-style: preserve-3d;
+  transform: translate3d(0, 0, -165px) rotateX(7.5deg) scale(1.18);
+  transform-origin: 50% 46%;
+  will-change: transform;
+  -webkit-mask-image: radial-gradient(
+    ellipse 49% 49% at 50% 48%,
+    rgba(0, 0, 0, 1) 52%,
+    rgba(0, 0, 0, 0.82) 74%,
+    rgba(0, 0, 0, 0.34) 88%,
+    rgba(0, 0, 0, 0) 99%
+  );
+  mask-image: radial-gradient(
+    ellipse 49% 49% at 50% 48%,
+    rgba(0, 0, 0, 1) 52%,
+    rgba(0, 0, 0, 0.82) 74%,
+    rgba(0, 0, 0, 0.34) 88%,
+    rgba(0, 0, 0, 0) 99%
+  );
+}
+
+.tasks-athens-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 46%;
+  opacity: 0;
+  filter: grayscale(0.38) sepia(0.24) contrast(1.12) brightness(0.88);
+  transition: opacity 1.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tasks-athens-img.is-loaded {
+  opacity: 0.48;
+}
+
+.tasks-athens-vignette {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 76% 58% at 50% 38%, rgba(201, 174, 124, 0.05) 0%, rgba(8, 8, 9, 0) 70%),
+    linear-gradient(
+      180deg,
+      rgba(8, 8, 9, 0.42) 0%,
+      rgba(8, 8, 9, 0.1) 22%,
+      rgba(8, 8, 9, 0.14) 76%,
+      rgba(8, 8, 9, 0.72) 96%,
+      #080809 100%
+    ),
+    radial-gradient(ellipse 96% 90% at 50% 48%, rgba(8, 8, 9, 0) 62%, rgba(8, 8, 9, 0.62) 100%);
+}
+
+.tasks-foreground {
+  position: relative;
+  z-index: 1;
+}
+
+body[data-route="tasks"].is-gallery .app-main .panel {
+  background: rgba(16, 15, 14, 0.72);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-color: rgba(250, 246, 238, 0.12);
+}
+
+body[data-route="tasks"].is-gallery .app-main .panel.empty-state {
+  background: rgba(10, 9, 8, 0.22);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  border-color: rgba(250, 246, 238, 0.09);
+  box-shadow: none;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.78);
+}
+
+body[data-route="tasks"].is-gallery .app-main .select {
+  background-color: rgba(16, 15, 14, 0.66);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+/* ============================================================
    Collapsible Inline Translator Note ("编写译注") UI
    ============================================================ */
 .wb-note-mode-bar {
