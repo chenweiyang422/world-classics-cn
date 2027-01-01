@@ -1126,6 +1126,38 @@ ${bodyHtml}</body></html>`;
     return sendJson(res, 201, { id: Number(info.lastInsertRowid) });
   }
 
+  // --- Update Annotation (author, editor/admin, or original seed note) ---
+  const patchAnnotMatch = pathname.match(/^\/api\/annotations\/(\d+)$/);
+  if (method === 'PATCH' && patchAnnotMatch) {
+    if (!requireRole(user, ['contributor', 'reviewer', 'admin'], res)) return;
+    const annotId = Number(patchAnnotMatch[1]);
+    const existing = db.prepare(`SELECT * FROM annotations WHERE id = ?`).get(annotId);
+    if (!existing) return sendError(res, 404, '未找到该译注');
+    if (existing.author_id && existing.author_id !== user.id && !['reviewer', 'admin'].includes(user.role)) {
+      return sendError(res, 403, '仅译注作者或审校编辑可修改该译注');
+    }
+    const body = await readBody(req);
+    const allowedTypes = ['translator_note', 'allusion', 'original_note'];
+    const noteType = allowedTypes.includes(body.note_type) ? body.note_type : existing.note_type;
+    const termPhrase = body.term_phrase !== undefined ? String(body.term_phrase || '').trim() : existing.term_phrase;
+    const content = body.content !== undefined ? String(body.content || '').trim() : existing.content;
+    const anchorOffset =
+      body.anchor_offset !== undefined
+        ? Number.isInteger(body.anchor_offset) && body.anchor_offset >= 0
+          ? body.anchor_offset
+          : null
+        : existing.anchor_offset;
+    if (!content) return sendError(res, 400, '译注正文不能为空');
+    db.prepare(`UPDATE annotations SET note_type = ?, term_phrase = ?, anchor_offset = ?, content = ? WHERE id = ?`).run(
+      noteType,
+      termPhrase || existing.term_phrase,
+      anchorOffset,
+      content,
+      annotId
+    );
+    return sendJson(res, 200, { ok: true, id: annotId });
+  }
+
   // --- Delete Annotation (author or editor/admin) ---
   const delAnnotMatch = pathname.match(/^\/api\/annotations\/(\d+)$/);
   if (method === 'DELETE' && delAnnotMatch) {

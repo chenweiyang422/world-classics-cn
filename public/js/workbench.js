@@ -9,6 +9,7 @@ import {
   toast,
   highlightGlossaryTerms,
   renderTranslationWithAnnotations,
+  resolveAnnotationOffset,
   openDrawer,
   openModal,
   loadingHtml,
@@ -145,12 +146,14 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
   // Unified pending edits bag (persisted per-paragraph in localStorage until batch submitted from top-right)
   const pendingEdits = new Map(); // paraId -> { paraId, para_index, anchor, original_text, baseText, text, status, _static }
 
-  // Translator-note writing state — ALWAYS collapsed by default
+  // Translator-note workspace state — ALWAYS collapsed by default.
+  // Same anchor position always maps to the same unified workspace (edit existing or add new).
   let noteMode = false;
   let notePickingParaId = null;
-  let noteComposer = null; // { paraId, anchorOffset, termPhrase, noteType, content }
-  let pendingSelectionNote = null; // { paraId, anchorOffset, termPhrase }
+  let noteComposer = null;
+  let pendingSelectionNote = null; // { paraId, anchorOffset, termPhrase, existingAnnotId }
   let suppressNextNoteClickUntil = 0;
+  let hoverPopTimer = null;
 
   let activeDrawerParaId = null;
   let activeDrawerTab = 'proposals'; // 'proposals' | 'history' | 'notes' | 'status'
@@ -472,7 +475,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         <div class="wb-note-mode-bar" id="wb-note-mode-bar" ${noteMode ? '' : 'hidden'}>
           <div class="wb-note-mode-inner">
             <span class="wb-note-mode-dot" aria-hidden="true"></span>
-            <span><strong>编写译注模式</strong> · 在右侧「译文」栏点击任意位置或拖选词句，即可在对应位置插入并编写译注</span>
+            <span><strong>编写译注模式</strong> · 点击任意上标或译文位置即可打开该位置的统一译注工作区（支持修改原译注或新增译注）</span>
             <span style="flex:1"></span>
             <button type="button" class="btn btn-xs btn-quiet" id="wb-note-mode-exit">收起 (Esc)</button>
           </div>
@@ -622,34 +625,196 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     `;
   }
 
+  function getParaNoteEntries(p) {
+    const text = String(p?.current_translation || '');
+    return (p?.annotations || []).map((annot, idx) => ({
+      annot,
+      idx,
+      offset: resolveAnnotationOffset(text, annot),
+    }));
+  }
+
+  function findNotesAtPosition(p, offset, termPhrase = '') {
+    const entries = getParaNoteEntries(p);
+    if (!entries.length) return [];
+    const cleanPhrase = String(termPhrase || '').trim();
+    const matched = entries.filter((e) => {
+      if (e.offset === offset) return true;
+      if (Math.abs(e.offset - offset) <= 1) return true;
+      if (cleanPhrase && e.annot.term_phrase && e.annot.term_phrase === cleanPhrase && Math.abs(e.offset - offset) <= 3) {
+        return true;
+      }
+      return false;
+    });
+    return matched;
+  }
+
+  function canEditAnnotation(a) {
+    if (!canContribute() || !a) return false;
+    if (isEditor()) return true;
+    if (a._static_note || !a.author_id) return true;
+    return state.user?.id === a.author_id;
+  }
+
+  function canDeleteAnnotation(a) {
+    if (!canContribute() || !a) return false;
+    if (isEditor()) return true;
+    return Boolean(a.author_id && state.user?.id === a.author_id);
+  }
+
+  function isNoteComposerDirty() {
+    const c = noteComposer;
+    if (!c) return false;
+    if (c.editingAnnotId === null) {
+      return Boolean(String(c.content || '').trim());
+    }
+    return (
+      String(c.termPhrase || '').trim() !== String(c.origPhrase || '').trim() ||
+      c.noteType !== c.origType ||
+      String(c.content || '').trim() !== String(c.origContent || '').trim() ||
+      c.anchorOffset !== c.origOffset
+    );
+  }
+
+  async function refreshChapterSilently(oldParaId = null, newParaId = null) {
+    const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (statusFilter) qs.set('status', statusFilter);
+    if (searchQ) qs.set('q', searchQ);
+    const fresh = await api(`/api/chapters/${chapterId}/paragraphs?${qs.toString()}`);
+    chapterData = fresh;
+    detailCache.clear();
+    hydratePendingEditsFromDrafts();
+    if (oldParaId && newParaId && oldParaId !== newParaId) {
+      if (focusedParaId === oldParaId) focusedParaId = newParaId;
+      if (editingParaId === oldParaId) editingParaId = newParaId;
+      renderStream();
+    } else if (oldParaId) {
+      const row = document.getElementById(`wb-row-${oldParaId}`);
+      if (row) patchRow(oldParaId);
+      else renderStream();
+    } else {
+      renderStream();
+    }
+    if (activeDrawerParaId && document.getElementById('drawer-root')?.children.length) {
+      const targetDrawerId = activeDrawerParaId === oldParaId && newParaId ? newParaId : activeDrawerParaId;
+      await openParaDrawer(targetDrawerId, activeDrawerTab, true);
+    }
+  }
+
   function renderNoteComposerHtml(p) {
     if (noteComposer && noteComposer.paraId === p.id) {
       const c = noteComposer;
-      if (!canContribute()) {
+      const entries = getParaNoteEntries(p);
+      const samePosEntries = entries.filter((e) => Math.abs(e.offset - c.anchorOffset) <= 1);
+      const activeEntry = c.editingAnnotId !== null ? entries.find((e) => String(e.annot.id) === String(c.editingAnnotId)) : null;
+      const isEditingExisting = Boolean(activeEntry);
+      const isOriginalSeed = Boolean(activeEntry && (activeEntry.annot._static_note || !activeEntry.annot.author_id || Number.isInteger(activeEntry.annot.source_footnote_num)));
+      const editable = isEditingExisting ? canEditAnnotation(activeEntry.annot) : canContribute();
+      const deletable = isEditingExisting && canDeleteAnnotation(activeEntry.annot);
+      const dirty = isNoteComposerDirty();
+
+      const modeTitle = !isEditingExisting
+        ? '新建译注'
+        : isOriginalSeed
+          ? '修订原译注'
+          : editable
+            ? '编辑译注'
+            : '查看译注';
+
+      const navStripHtml = entries.length
+        ? `<div class="wb-note-strip" role="tablist" aria-label="本段译注位置导航">
+            ${entries
+              .map((e) => {
+                const isAct = isEditingExisting && String(e.annot.id) === String(c.editingAnnotId);
+                const shortLabel = String(e.annot.term_phrase || `注 ${e.idx + 1}`).slice(0, 12);
+                const origTag = e.annot._static_note || !e.annot.author_id ? '<span class="wb-note-pill-tag">原</span>' : '';
+                return `<button type="button" class="wb-note-pill ${isAct ? 'active' : ''}" data-open-note-id="${esc(e.annot.id)}" data-note-para="${p.id}" title="${esc(e.annot.term_phrase || `注 ${e.idx + 1}`)}">${e.idx + 1} ${esc(shortLabel)}${origTag}</button>`;
+              })
+              .join('')}
+            <button type="button" class="wb-note-pill add-new ${!isEditingExisting && !c.isRepositioning ? 'active' : ''}" data-new-note-pick="${p.id}" title="在译文中选择新位置添加译注">+ 新位置</button>
+          </div>`
+        : '';
+
+      const samePosTabsHtml =
+        samePosEntries.length > 1 || (samePosEntries.length >= 1 && !isEditingExisting)
+          ? `<div class="wb-note-samepos-bar">
+              <span class="wb-note-samepos-label">同位置译注</span>
+              ${samePosEntries
+                .map((e, i) => {
+                  const isAct = isEditingExisting && String(e.annot.id) === String(c.editingAnnotId);
+                  const typeLbl = e.annot.note_type === 'original_note' ? '原注' : e.annot.note_type === 'allusion' ? '典故注' : '译注';
+                  return `<button type="button" class="wb-note-subtab ${isAct ? 'active' : ''}" data-open-note-id="${esc(e.annot.id)}" data-note-para="${p.id}">#${e.idx + 1} ${esc(typeLbl)}${i === 0 && (e.annot._static_note || !e.annot.author_id) ? '·原' : ''}</button>`;
+                })
+                .join('')}
+              ${
+                canContribute()
+                  ? `<button type="button" class="wb-note-subtab ${!isEditingExisting ? 'active' : ''}" data-add-same-pos="${p.id}">+ 同位置补充</button>`
+                  : ''
+              }
+            </div>`
+          : '';
+
+      const repositionBarHtml = c.isRepositioning
+        ? `<div class="wb-note-reposition-bar">
+            <span class="wb-note-mode-dot" aria-hidden="true"></span>
+            <span>点击或划选上方译文，即可将本条译注锚点移至新位置</span>
+            <span style="flex:1"></span>
+            <button type="button" class="btn btn-xs" data-reposition-end="${p.id}">移到段末</button>
+            <button type="button" class="btn btn-xs btn-quiet" data-cancel-reposition>取消调整</button>
+          </div>`
+        : '';
+
+      if (!editable) {
+        const a = activeEntry?.annot;
+        const typeLabel = a?.note_type === 'original_note' ? '原注' : a?.note_type === 'allusion' ? '典故注' : '译注';
         return `
           <div class="wb-note-composer" id="wb-note-composer">
+            ${navStripHtml}
             <div class="wb-note-composer-head">
-              <span class="wb-note-composer-title">编写译注 · 已选位置</span>
-              <button type="button" class="wb-action-btn icon-only" data-close-note-composer aria-label="收起">✕</button>
+              <div class="wb-note-composer-head-left">
+                <span class="wb-note-composer-title">${esc(modeTitle)}</span>
+                <span class="wb-note-pos-chip">${formatPositionPreviewHtml(p.current_translation, c.anchorOffset)}</span>
+              </div>
+              <button type="button" class="wb-action-btn icon-only" data-close-note-composer title="收起 (Esc)" aria-label="收起">✕</button>
             </div>
+            ${samePosTabsHtml}
             <div class="wb-note-composer-body">
-              <div class="wb-note-pos-preview">${formatPositionPreviewHtml(p.current_translation, c.anchorOffset)}</div>
-              <div class="wb-inline-note-line mt-8">登录后即可在此位置保存译注。<button type="button" class="link-btn" data-open-login>登录 / 注册</button></div>
+              ${
+                a
+                  ? `<div class="wb-note-readonly-head">
+                      <strong>${esc(a.term_phrase || '译注')}</strong>
+                      <span class="badge badge-neutral">${esc(typeLabel)}</span>
+                      <span class="text-sm text-muted">· ${esc(a.author_name || '编辑部')}</span>
+                    </div>
+                    <div class="wb-note-readonly-body font-serif">${esc(a.content)}</div>`
+                  : ''
+              }
+              <div class="wb-inline-note-line mt-10">
+                ${
+                  !state.user
+                    ? `登录后即可修订原译注或在此位置编写译注。<button type="button" class="link-btn" data-open-login>登录 / 注册</button>`
+                    : `此为他人译注，仅作者或审校编辑可修改。<button type="button" class="link-btn" data-add-same-pos="${p.id}">同位置补充一条</button>`
+                }
+              </div>
             </div>
           </div>`;
       }
+
       return `
         <div class="wb-note-composer" id="wb-note-composer">
+          ${navStripHtml}
           <div class="wb-note-composer-head">
             <div class="wb-note-composer-head-left">
-              <span class="wb-note-composer-title">编写译注</span>
-              <span class="wb-note-pos-chip" title="点击译文其他位置可实时调整插注点">位置：${formatPositionPreviewHtml(p.current_translation, c.anchorOffset)}</span>
+              <span class="wb-note-composer-title ${isOriginalSeed ? 'is-seed' : ''}">${esc(modeTitle)}</span>
+              <span class="wb-note-pos-chip" title="当前译注锚点上下文">${formatPositionPreviewHtml(p.current_translation, c.anchorOffset)}</span>
             </div>
             <div class="flex-row" style="gap:4px">
-              <button type="button" class="wb-action-btn" data-repick-note="${p.id}" title="在上方译文中重新点击或划选位置">重选位置</button>
+              <button type="button" class="wb-action-btn ${c.isRepositioning ? 'primary-tint' : ''}" data-toggle-reposition="${p.id}" title="调整此译注在译文中的锚点位置">${c.isRepositioning ? '选点中…' : '调整位置'}</button>
               <button type="button" class="wb-action-btn icon-only" data-close-note-composer title="收起 (Esc)" aria-label="收起">✕</button>
             </div>
           </div>
+          ${samePosTabsHtml}
+          ${repositionBarHtml}
           <div class="wb-note-composer-body">
             <div class="wb-note-composer-row">
               <input type="text" class="input wb-note-phrase-input" id="wb-note-phrase" value="${esc(c.termPhrase)}" placeholder="锚点词句（如：比雷埃夫斯港）" />
@@ -660,12 +825,18 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
                 ).join('')}
               </div>
             </div>
-            <textarea class="wb-note-textarea" id="wb-note-content" rows="3" placeholder="编写译注内容：解释专名典故、原文语义或译法考量…">${esc(c.content)}</textarea>
+            <textarea class="wb-note-textarea" id="wb-note-content" rows="3" placeholder="编写或修订译注内容：解释专名典故、原文语义或译法考量…">${esc(c.content)}</textarea>
             <div class="wb-note-composer-foot">
-              <span class="wb-kbd-hint"><kbd>⌘</kbd><kbd>↵</kbd> 保存 · <kbd>Esc</kbd> 收起</span>
+              <div class="wb-note-foot-left">
+                ${deletable ? `<button type="button" class="wb-micro-link danger" id="wb-note-del-btn">删除</button>` : ''}
+                ${isEditingExisting ? `<button type="button" class="wb-micro-link" id="wb-note-reset-btn" style="${dirty ? '' : 'display:none'}">还原</button>` : ''}
+                ${isEditingExisting && canContribute() ? `<button type="button" class="wb-micro-link" data-add-same-pos="${p.id}" title="保留当前译注，在同一位置再补充一条">+ 同位置补充</button>` : ''}
+                ${isEditingExisting && c.authorName ? `<span class="wb-note-author-meta">${esc(c.authorName)}</span>` : ''}
+              </div>
               <div class="flex-row" style="gap:6px">
+                <span class="wb-kbd-hint"><kbd>⌘</kbd><kbd>↵</kbd> 保存 · <kbd>Esc</kbd> 收起</span>
                 <button type="button" class="btn btn-sm btn-quiet" data-close-note-composer>收起</button>
-                <button type="button" class="btn btn-primary btn-sm" id="wb-note-save-btn">保存译注</button>
+                <button type="button" class="btn btn-primary btn-sm" id="wb-note-save-btn">${isEditingExisting ? '保存修改' : '保存译注'}</button>
               </div>
             </div>
           </div>
@@ -674,10 +845,11 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
 
     if (notePickingParaId === p.id) {
       const textLen = String(p.current_translation || '').length;
+      const entries = getParaNoteEntries(p);
       return `
         <div class="wb-note-pick-bar" id="wb-note-pick-bar">
           <span class="wb-note-mode-dot" aria-hidden="true"></span>
-          <span>请在上方译文中<strong>点击插入位置</strong>或<strong>拖选词句</strong></span>
+          <span>在上方译文中<strong>点击位置</strong>或<strong>拖选词句</strong>${entries.length ? '（点击已有上标可直接编辑原译注）' : ''}</span>
           <span style="flex:1"></span>
           <button type="button" class="btn btn-xs" data-pick-para-end="${p.id}" data-end-offset="${textLen}">放在段末</button>
           <button type="button" class="btn btn-xs btn-quiet" data-close-note-composer>收起</button>
@@ -695,12 +867,16 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     const displayText = staged ? staged.text : p.current_translation || '';
     const hasTrans = String(displayText).trim().length > 0;
     const hasPending = Boolean(staged);
-    const pendingOffset = noteComposer && noteComposer.paraId === p.id ? noteComposer.anchorOffset : null;
+    const isComposerHere = noteComposer && noteComposer.paraId === p.id;
+    const showPendingCaret =
+      isComposerHere && (noteComposer.editingAnnotId === null || noteComposer.isRepositioning || noteComposer.anchorOffset !== noteComposer.origOffset);
+    const pendingOffset = showPendingCaret ? noteComposer.anchorOffset : null;
+    const activeAnnotId = isComposerHere && noteComposer.editingAnnotId !== null ? noteComposer.editingAnnotId : null;
     const transHtml = !hasTrans
       ? `<span class="wb-untranslated-hint">暂未翻译 · 点击撰写首版译文</span>`
       : showAiCompare && p.ai_draft && displayText !== p.ai_draft
         ? `<span class="diff-del">${esc(p.ai_draft)}</span><br><span class="diff-ins">${esc(displayText)}</span>`
-        : renderTranslationWithAnnotations(displayText, glossary, p.annotations || [], p.id, { pendingOffset });
+        : renderTranslationWithAnnotations(displayText, glossary, p.annotations || [], p.id, { pendingOffset, activeAnnotId });
     const discussCount = (p.pending_proposals || 0) + (p.comment_count || 0);
     const noteCount = (p.annotations || []).length;
 
@@ -726,7 +902,7 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
                    ${hasPending ? `<button type="button" class="wb-action-btn" data-discard-pending="${p.id}">还原</button>` : ''}
                    ${
                      hasTrans
-                       ? `<button type="button" class="wb-action-btn ${isNoteActive ? 'primary-tint' : ''}" data-start-note="${p.id}">编写译注${noteCount ? `<span class="wb-action-count muted">${noteCount}</span>` : ''}</button>`
+                       ? `<button type="button" class="wb-action-btn ${isNoteActive ? 'primary-tint' : ''}" data-start-note="${p.id}">${noteCount ? '译注' : '编写译注'}${noteCount ? `<span class="wb-action-count muted">${noteCount}</span>` : ''}</button>`
                        : ''
                    }
                    <button type="button" class="wb-action-btn" data-open-diff="${p.id}">上传难点</button>
@@ -791,6 +967,37 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     if (noteComposer && noteComposer.paraId === pid) bindNoteComposerEvents();
   }
 
+  function hideNoteHoverPop() {
+    if (hoverPopTimer) {
+      clearTimeout(hoverPopTimer);
+      hoverPopTimer = null;
+    }
+    document.getElementById('wb-note-hover-pop')?.remove();
+  }
+
+  function showNoteHoverPop(anchorEl, p, a, idx) {
+    hideNoteHoverPop();
+    const typeLabel = a.note_type === 'original_note' ? '原注' : a.note_type === 'allusion' ? '典故注' : '译注';
+    const pop = document.createElement('div');
+    pop.id = 'wb-note-hover-pop';
+    pop.className = 'wb-note-hover-pop';
+    pop.innerHTML = `
+      <div class="wb-note-hover-head">
+        <span class="badge badge-neutral">${esc(typeLabel)}</span>
+        <strong class="wb-note-hover-phrase">${esc(a.term_phrase || `注 ${idx + 1}`)}</strong>
+      </div>
+      <div class="wb-note-hover-body font-serif">${esc(String(a.content || '').slice(0, 140))}${String(a.content || '').length > 140 ? '…' : ''}</div>
+      <div class="wb-note-hover-foot">${esc(a.author_name || '编辑部')} · 点击打开译注工作区</div>
+    `;
+    document.body.appendChild(pop);
+    const rect = anchorEl.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const top = rect.top > pr.height + 14 ? rect.top - pr.height - 8 : rect.bottom + 8;
+    const left = Math.max(12, Math.min(window.innerWidth - pr.width - 12, rect.left + rect.width / 2 - pr.width / 2));
+    pop.style.top = `${top}px`;
+    pop.style.left = `${left}px`;
+  }
+
   function hideSelectionNotePop() {
     pendingSelectionNote = null;
     document.getElementById('wb-sel-note-pop')?.remove();
@@ -802,8 +1009,11 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     const pop = document.createElement('button');
     pop.type = 'button';
     pop.id = 'wb-sel-note-pop';
-    pop.className = 'wb-sel-note-pop';
-    pop.innerHTML = `<span class="wb-sel-note-plus">+</span> 编写译注`;
+    pop.className = `wb-sel-note-pop ${info.existingAnnotId !== null ? 'is-existing' : ''}`;
+    pop.innerHTML =
+      info.existingAnnotId !== null
+        ? `<span class="wb-sel-note-plus">✎</span> 编辑此位置译注`
+        : `<span class="wb-sel-note-plus">+</span> 编写译注`;
     document.body.appendChild(pop);
     const popRect = pop.getBoundingClientRect();
     const top = Math.max(8, rect.top - popRect.height - 8);
@@ -816,7 +1026,12 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       const target = pendingSelectionNote;
       hideSelectionNotePop();
       window.getSelection?.()?.removeAllRanges();
-      if (target) openNoteComposerAt(target.paraId, target.anchorOffset, target.termPhrase);
+      if (!target) return;
+      if (target.existingAnnotId !== null) {
+        openNoteWorkspaceForAnnotation(target.paraId, target.existingAnnotId);
+      } else {
+        openNoteComposerAt(target.paraId, target.anchorOffset, target.termPhrase);
+      }
     };
   }
 
@@ -829,13 +1044,24 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     if (prevPick && prevPick !== prevComp) patchRow(prevPick);
   }
 
-  function startNotePickingForPara(pid) {
+  function startNotePickingForPara(pid, { forcePick = false } = {}) {
     const p = findPara(pid);
     if (!p || !String(p.current_translation || '').trim()) {
       toast('请先撰写该段译文后再添加译注');
       return;
     }
     hideSelectionNotePop();
+    hideNoteHoverPop();
+    // If paragraph already has notes and caller didn't explicitly ask to pick a brand-new spot,
+    // toggle open its unified workspace on the first note (or close if already open on this para)
+    if (!forcePick && (p.annotations || []).length > 0) {
+      if (noteComposer && noteComposer.paraId === pid) {
+        closeNoteComposer();
+        return;
+      }
+      openNoteWorkspaceForAnnotation(pid, p.annotations[0].id);
+      return;
+    }
     const prevComp = noteComposer?.paraId;
     const prevPick = notePickingParaId;
     noteComposer = null;
@@ -846,26 +1072,58 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     setFocused(pid, false);
   }
 
-  function openNoteComposerAt(paraId, anchorOffset, termPhrase) {
+  function openNoteWorkspaceForAnnotation(paraId, annotId, { toggleIfSame = false } = {}) {
     const p = findPara(paraId);
     if (!p) return;
-    const text = String(p.current_translation || '');
-    const safeOffset = Math.max(0, Math.min(text.length, Number.isInteger(anchorOffset) ? anchorOffset : text.length));
-    const phrase = String(termPhrase || '').trim() || inferAnchorPhrase(text, safeOffset);
+    hideSelectionNotePop();
+    hideNoteHoverPop();
+    const entries = getParaNoteEntries(p);
+    const entry = entries.find((e) => String(e.annot.id) === String(annotId));
+    if (!entry) return;
 
+    if (
+      toggleIfSame &&
+      noteComposer &&
+      noteComposer.paraId === paraId &&
+      String(noteComposer.editingAnnotId) === String(entry.annot.id) &&
+      !isNoteComposerDirty()
+    ) {
+      closeNoteComposer();
+      return;
+    }
+
+    if (
+      noteComposer &&
+      (noteComposer.paraId !== paraId || String(noteComposer.editingAnnotId) !== String(entry.annot.id)) &&
+      isNoteComposerDirty() &&
+      !confirm('当前译注有未保存的修改，确定切换吗？')
+    ) {
+      return;
+    }
+
+    const a = entry.annot;
     const prevComp = noteComposer?.paraId;
     const prevPick = notePickingParaId;
-    // Preserve typed draft content if user is simply repositioning within the same paragraph
-    const existingContent = prevComp === paraId ? (document.getElementById('wb-note-content')?.value ?? noteComposer.content ?? '') : '';
-    const existingType = prevComp === paraId ? noteComposer.noteType : 'translator_note';
+    const phrase = String(a.term_phrase || '').trim() || inferAnchorPhrase(p.current_translation, entry.offset);
+    const noteType = a.note_type || 'translator_note';
+    const content = String(a.content || '');
 
     notePickingParaId = null;
     noteComposer = {
       paraId,
-      anchorOffset: safeOffset,
+      anchorOffset: entry.offset,
+      editingAnnotId: a.id,
+      sourceFootnoteNum: Number.isInteger(a.source_footnote_num) ? a.source_footnote_num : null,
+      isStaticNote: Boolean(a._static_note),
+      isRepositioning: false,
       termPhrase: phrase,
-      noteType: existingType,
-      content: existingContent,
+      noteType,
+      content,
+      origPhrase: phrase,
+      origType: noteType,
+      origContent: content,
+      origOffset: entry.offset,
+      authorName: a.author_name || '编辑部',
     };
 
     if (prevComp && prevComp !== paraId) patchRow(prevComp);
@@ -874,8 +1132,81 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     setFocused(paraId, false);
     const contentEl = document.getElementById('wb-note-content');
     if (contentEl) {
+      autoSizeTextarea(contentEl);
       contentEl.focus({ preventScroll: true });
       contentEl.setSelectionRange(contentEl.value.length, contentEl.value.length);
+    }
+  }
+
+  function openNoteComposerAt(paraId, anchorOffset, termPhrase, { forceNew = false } = {}) {
+    const p = findPara(paraId);
+    if (!p) return;
+    hideSelectionNotePop();
+    hideNoteHoverPop();
+    const text = String(p.current_translation || '');
+    const safeOffset = Math.max(0, Math.min(text.length, Number.isInteger(anchorOffset) ? anchorOffset : text.length));
+
+    // If user is currently repositioning an existing/new note in this paragraph, move its anchor without losing content
+    if (!forceNew && noteComposer && noteComposer.paraId === paraId && noteComposer.isRepositioning) {
+      const livePhrase = document.getElementById('wb-note-phrase')?.value ?? noteComposer.termPhrase;
+      const liveContent = document.getElementById('wb-note-content')?.value ?? noteComposer.content;
+      noteComposer.anchorOffset = safeOffset;
+      noteComposer.isRepositioning = false;
+      noteComposer.content = liveContent;
+      if (termPhrase) noteComposer.termPhrase = termPhrase;
+      else if (!String(livePhrase || '').trim()) noteComposer.termPhrase = inferAnchorPhrase(text, safeOffset);
+      patchRow(paraId);
+      const contentEl = document.getElementById('wb-note-content');
+      if (contentEl) {
+        autoSizeTextarea(contentEl);
+        contentEl.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    // Same position maps to the SAME unified workspace: if a note already exists here, open it for editing!
+    if (!forceNew) {
+      const matched = findNotesAtPosition(p, safeOffset, termPhrase);
+      if (matched.length > 0) {
+        openNoteWorkspaceForAnnotation(paraId, matched[0].annot.id);
+        return;
+      }
+    }
+
+    if (noteComposer && isNoteComposerDirty() && !confirm('当前译注有未保存的修改，确定切换吗？')) {
+      return;
+    }
+
+    const phrase = String(termPhrase || '').trim() || inferAnchorPhrase(text, safeOffset);
+    const prevComp = noteComposer?.paraId;
+    const prevPick = notePickingParaId;
+
+    notePickingParaId = null;
+    noteComposer = {
+      paraId,
+      anchorOffset: safeOffset,
+      editingAnnotId: null,
+      sourceFootnoteNum: null,
+      isStaticNote: false,
+      isRepositioning: false,
+      termPhrase: phrase,
+      noteType: 'translator_note',
+      content: '',
+      origPhrase: phrase,
+      origType: 'translator_note',
+      origContent: '',
+      origOffset: safeOffset,
+      authorName: '',
+    };
+
+    if (prevComp && prevComp !== paraId) patchRow(prevComp);
+    if (prevPick && prevPick !== paraId && prevPick !== prevComp) patchRow(prevPick);
+    patchRow(paraId);
+    setFocused(paraId, false);
+    const contentEl = document.getElementById('wb-note-content');
+    if (contentEl) {
+      autoSizeTextarea(contentEl);
+      contentEl.focus({ preventScroll: true });
     }
   }
 
@@ -888,15 +1219,26 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
     const phraseEl = document.getElementById('wb-note-phrase');
     const contentEl = document.getElementById('wb-note-content');
     const saveBtn = document.getElementById('wb-note-save-btn');
+    const delBtn = document.getElementById('wb-note-del-btn');
+    const resetBtn = document.getElementById('wb-note-reset-btn');
+
+    if (contentEl) autoSizeTextarea(contentEl);
+
+    const syncDirtyUI = () => {
+      if (resetBtn) resetBtn.style.display = isNoteComposerDirty() ? '' : 'none';
+    };
 
     if (phraseEl) {
       phraseEl.oninput = () => {
         if (noteComposer) noteComposer.termPhrase = phraseEl.value;
+        syncDirtyUI();
       };
     }
     if (contentEl) {
       contentEl.oninput = () => {
         if (noteComposer) noteComposer.content = contentEl.value;
+        autoSizeTextarea(contentEl);
+        syncDirtyUI();
       };
     }
     comp.querySelectorAll('[data-note-type]').forEach((btn) => {
@@ -904,8 +1246,58 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         if (!noteComposer) return;
         noteComposer.noteType = btn.dataset.noteType;
         comp.querySelectorAll('[data-note-type]').forEach((b) => b.classList.toggle('active', b === btn));
+        syncDirtyUI();
       };
     });
+
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        if (!noteComposer) return;
+        noteComposer.termPhrase = noteComposer.origPhrase;
+        noteComposer.noteType = noteComposer.origType;
+        noteComposer.content = noteComposer.origContent;
+        noteComposer.anchorOffset = noteComposer.origOffset;
+        noteComposer.isRepositioning = false;
+        patchRow(p.id);
+      };
+    }
+
+    if (delBtn) {
+      delBtn.onclick = async () => {
+        if (!noteComposer || noteComposer.editingAnnotId === null) return;
+        const msg = noteComposer.isStaticNote || noteComposer.sourceFootnoteNum !== null
+          ? '确定移除这条原译注吗？'
+          : '确定删除这条译注吗？';
+        if (!confirm(msg)) return;
+        delBtn.disabled = true;
+        try {
+          let newParaId = null;
+          if (noteComposer.isStaticNote && noteComposer.sourceFootnoteNum !== null) {
+            const res = await api(`/api/paragraphs/${p.id}/annotations`, {
+              method: 'POST',
+              body: {
+                note_type: noteComposer.noteType || 'translator_note',
+                term_phrase: '',
+                anchor_offset: noteComposer.anchorOffset,
+                content: '',
+                source_footnote_num: noteComposer.sourceFootnoteNum,
+                status: 'hidden',
+              },
+            });
+            newParaId = res?.paragraph_id || null;
+          } else {
+            await api(`/api/annotations/${noteComposer.editingAnnotId}`, { method: 'DELETE' });
+          }
+          toast('译注已删除', 'success');
+          noteComposer = null;
+          notePickingParaId = null;
+          await refreshChapterSilently(p.id, newParaId);
+        } catch (err) {
+          toast(err.message, 'error');
+          delBtn.disabled = false;
+        }
+      };
+    }
 
     const submitNote = async () => {
       if (!noteComposer) return;
@@ -916,29 +1308,53 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         contentEl?.focus();
         return;
       }
+      if (noteComposer.editingAnnotId !== null && !isNoteComposerDirty()) {
+        closeNoteComposer();
+        return;
+      }
       if (saveBtn) {
         saveBtn.disabled = true;
         saveBtn.textContent = '保存中…';
       }
       try {
-        await api(`/api/paragraphs/${p.id}/annotations`, {
-          method: 'POST',
-          body: {
+        let newParaId = null;
+        const isEditingExisting = noteComposer.editingAnnotId !== null;
+        if (isEditingExisting && !noteComposer.isStaticNote && Number(noteComposer.editingAnnotId) > 0) {
+          await api(`/api/annotations/${noteComposer.editingAnnotId}`, {
+            method: 'PATCH',
+            body: {
+              note_type: noteComposer.noteType || 'translator_note',
+              term_phrase: phrase,
+              anchor_offset: noteComposer.anchorOffset,
+              content,
+            },
+          });
+          toast('译注已更新', 'success');
+        } else {
+          const payload = {
             note_type: noteComposer.noteType || 'translator_note',
             term_phrase: phrase,
             anchor_offset: noteComposer.anchorOffset,
             content,
-          },
-        });
-        toast('译注已保存', 'success');
+          };
+          if (noteComposer.sourceFootnoteNum !== null) {
+            payload.source_footnote_num = noteComposer.sourceFootnoteNum;
+          }
+          const res = await api(`/api/paragraphs/${p.id}/annotations`, {
+            method: 'POST',
+            body: payload,
+          });
+          newParaId = res?.paragraph_id || null;
+          toast(noteComposer.isStaticNote ? '原译注已修订保存' : '译注已保存', 'success');
+        }
         noteComposer = null;
         notePickingParaId = null;
-        await loadChapter();
+        await refreshChapterSilently(p.id, newParaId);
       } catch (err) {
         toast(err.message, 'error');
         if (saveBtn) {
           saveBtn.disabled = false;
-          saveBtn.textContent = '保存译注';
+          saveBtn.textContent = noteComposer?.editingAnnotId !== null ? '保存修改' : '保存译注';
         }
       }
     };
@@ -950,64 +1366,24 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         submitNote();
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
-        closeNoteComposer();
+        if (noteComposer?.isRepositioning) {
+          noteComposer.isRepositioning = false;
+          patchRow(p.id);
+        } else {
+          closeNoteComposer();
+        }
+      } else if (ev.altKey && (ev.key === '[' || ev.key === ']')) {
+        ev.preventDefault();
+        const entries = getParaNoteEntries(p);
+        if (entries.length < 2) return;
+        const curIdx = entries.findIndex((e) => String(e.annot.id) === String(noteComposer?.editingAnnotId));
+        const step = ev.key === ']' ? 1 : -1;
+        const nextIdx = curIdx < 0 ? 0 : (curIdx + step + entries.length) % entries.length;
+        openNoteWorkspaceForAnnotation(p.id, entries[nextIdx].annot.id);
       }
     };
     phraseEl?.addEventListener('keydown', onInputKey);
     contentEl?.addEventListener('keydown', onInputKey);
-  }
-
-  function openSingleNoteDrawer(paraId, annotIdx) {
-    const p = findPara(paraId);
-    const a = p?.annotations?.[annotIdx];
-    if (!p || !a) return;
-    activeDrawerParaId = null;
-    const typeLabel = a.note_type === 'original_note' ? '原注' : a.note_type === 'allusion' ? '典故背景注' : '译注';
-    const canDelete =
-      a.id > 0 &&
-      state.user &&
-      (state.user.id === a.author_id || state.user.role === 'reviewer' || state.user.role === 'admin');
-    const close = openDrawer(
-      `${typeLabel} · ${a.term_phrase || `注 ${annotIdx + 1}`}`,
-      `
-        <div class="wb-clean-item" style="padding-top:0">
-          <div class="flex-between mb-8">
-            <span class="badge badge-neutral">${esc(typeLabel)}</span>
-            <span class="text-sm text-muted">第 ${p.para_index} 段</span>
-          </div>
-          ${
-            Number.isInteger(a.anchor_offset) && a.anchor_offset >= 0
-              ? `<div class="wb-note-pos-preview mb-12">${formatPositionPreviewHtml(p.current_translation, a.anchor_offset)}</div>`
-              : ''
-          }
-          <div class="term-card-orig" style="font-size:16px">${esc(a.term_phrase)}</div>
-          <p class="term-card-body font-serif" style="font-size:15px;line-height:1.9">${esc(a.content)}</p>
-          <div class="text-sm text-muted mt-12">作者：${esc(a.author_name || '编辑部')}</div>
-        </div>
-        <div class="flex-between mt-12">
-          <button type="button" class="btn btn-sm" id="single-note-all-btn">查看本段全部批注</button>
-          ${canDelete ? `<button type="button" class="btn btn-sm btn-danger-outline" id="single-note-del-btn">删除译注</button>` : ''}
-        </div>
-      `
-    );
-    document.getElementById('single-note-all-btn').onclick = () => {
-      close();
-      openParaDrawer(p.id, 'notes');
-    };
-    const delBtn = document.getElementById('single-note-del-btn');
-    if (delBtn) {
-      delBtn.onclick = async () => {
-        if (!confirm('确定删除这条译注吗？')) return;
-        try {
-          await api(`/api/annotations/${a.id}`, { method: 'DELETE' });
-          toast('译注已删除', 'success');
-          close();
-          await loadChapter();
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
-    }
   }
 
   function setFocused(pid, scroll = true) {
@@ -1078,6 +1454,25 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
   // One delegated listener for the whole stream (rows are patched in place, so per-node
   // listeners would have to be re-attached on every edit).
   function bindStreamDelegation(stream) {
+    stream.addEventListener('mouseover', (ev) => {
+      const ref = ev.target.closest?.('.note-ref');
+      if (!ref || !stream.contains(ref)) return;
+      const pid = Number(ref.dataset.paraId);
+      const aidx = Number(ref.dataset.annotIdx);
+      const p = findPara(pid);
+      const a = p?.annotations?.[aidx];
+      if (!p || !a) return;
+      // Don't pop tooltip if this exact note is already open in the inline workspace
+      if (noteComposer && noteComposer.paraId === pid && String(noteComposer.editingAnnotId) === String(a.id)) return;
+      if (hoverPopTimer) clearTimeout(hoverPopTimer);
+      hoverPopTimer = setTimeout(() => showNoteHoverPop(ref, p, a, aidx), 150);
+    });
+
+    stream.addEventListener('mouseout', (ev) => {
+      const ref = ev.target.closest?.('.note-ref');
+      if (ref) hideNoteHoverPop();
+    });
+
     stream.addEventListener('mouseup', () => {
       const sel = window.getSelection?.();
       if (!sel || sel.isCollapsed || !sel.rangeCount) {
@@ -1101,7 +1496,11 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       const endOffset = getPlainOffsetFromNode(transView, rng.endContainer, rng.endOffset);
       if (endOffset < 0) return;
 
-      // In active note mode or paragraph picking mode, dragging text immediately pins & opens composer
+      const p = findPara(pid);
+      const matched = p ? findNotesAtPosition(p, endOffset, phrase) : [];
+      const existingAnnotId = matched.length ? matched[0].annot.id : null;
+
+      // In active note mode, paragraph picking mode, or repositioning, dragging text immediately pins/opens unified workspace
       if (noteMode || notePickingParaId === pid || (noteComposer && noteComposer.paraId === pid)) {
         hideSelectionNotePop();
         sel.removeAllRanges();
@@ -1110,10 +1509,15 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         return;
       }
 
-      // In default collapsed mode, show compact floating "+ 编写译注" button above selection
+      // In default collapsed mode, show smart floating button ("编辑此位置译注" if existing, else "+ 编写译注")
       const rect = rng.getBoundingClientRect();
       if (rect && (rect.width > 0 || rect.height > 0)) {
-        showSelectionNotePop(rect, { paraId: pid, anchorOffset: endOffset, termPhrase: phrase.slice(0, 32) });
+        showSelectionNotePop(rect, {
+          paraId: pid,
+          anchorOffset: endOffset,
+          termPhrase: phrase.slice(0, 32),
+          existingAnnotId,
+        });
       }
     });
 
@@ -1124,7 +1528,60 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       if (el.classList.contains('note-ref')) {
         ev.stopPropagation();
         hideSelectionNotePop();
-        openSingleNoteDrawer(Number(el.dataset.paraId), Number(el.dataset.annotIdx));
+        hideNoteHoverPop();
+        const pid = Number(el.dataset.paraId);
+        const annotId = el.dataset.annotId;
+        if (annotId !== undefined && annotId !== '') {
+          openNoteWorkspaceForAnnotation(pid, annotId, { toggleIfSame: true });
+        } else {
+          const p = findPara(pid);
+          const a = p?.annotations?.[Number(el.dataset.annotIdx)];
+          if (a) openNoteWorkspaceForAnnotation(pid, a.id, { toggleIfSame: true });
+        }
+        return;
+      }
+      if (el.dataset.openNoteId !== undefined) {
+        ev.stopPropagation();
+        openNoteWorkspaceForAnnotation(Number(el.dataset.notePara), el.dataset.openNoteId);
+        return;
+      }
+      if (el.dataset.addSamePos) {
+        ev.stopPropagation();
+        const pid = Number(el.dataset.addSamePos);
+        const p = findPara(pid);
+        if (!p || !noteComposer) return;
+        openNoteComposerAt(pid, noteComposer.anchorOffset, noteComposer.termPhrase, { forceNew: true });
+        return;
+      }
+      if (el.dataset.newNotePick) {
+        ev.stopPropagation();
+        startNotePickingForPara(Number(el.dataset.newNotePick), { forcePick: true });
+        return;
+      }
+      if (el.dataset.toggleReposition) {
+        ev.stopPropagation();
+        const pid = Number(el.dataset.toggleReposition);
+        if (noteComposer && noteComposer.paraId === pid) {
+          noteComposer.isRepositioning = !noteComposer.isRepositioning;
+          patchRow(pid);
+        }
+        return;
+      }
+      if (el.hasAttribute('data-cancel-reposition')) {
+        ev.stopPropagation();
+        if (noteComposer) {
+          noteComposer.isRepositioning = false;
+          patchRow(noteComposer.paraId);
+        }
+        return;
+      }
+      if (el.dataset.repositionEnd) {
+        ev.stopPropagation();
+        const pid = Number(el.dataset.repositionEnd);
+        const p = findPara(pid);
+        if (p && noteComposer && noteComposer.paraId === pid) {
+          openNoteComposerAt(pid, String(p.current_translation || '').length, '');
+        }
         return;
       }
       if (el.hasAttribute('data-close-note-composer')) {
@@ -1135,11 +1592,6 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       if (el.dataset.startNote) {
         ev.stopPropagation();
         startNotePickingForPara(Number(el.dataset.startNote));
-        return;
-      }
-      if (el.dataset.repickNote) {
-        ev.stopPropagation();
-        startNotePickingForPara(Number(el.dataset.repickNote));
         return;
       }
       if (el.dataset.pickParaEnd) {
@@ -1632,7 +2084,10 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
       e.preventDefault();
       document.getElementById('wb-search')?.focus();
     } else if (e.key === 'Escape') {
-      if (noteComposer || notePickingParaId) {
+      if (noteComposer?.isRepositioning) {
+        noteComposer.isRepositioning = false;
+        patchRow(noteComposer.paraId);
+      } else if (noteComposer || notePickingParaId) {
         closeNoteComposer();
       } else if (noteMode) {
         noteMode = false;
@@ -1647,12 +2102,16 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
   const onDocMouseDown = (ev) => {
     if (!ev.target.closest?.('#wb-sel-note-pop')) hideSelectionNotePop();
   };
-  const onWinScroll = () => hideSelectionNotePop();
+  const onWinScroll = () => {
+    hideSelectionNotePop();
+    hideNoteHoverPop();
+  };
   document.addEventListener('keydown', onKey);
   document.addEventListener('mousedown', onDocMouseDown);
   window.addEventListener('scroll', onWinScroll, { passive: true });
   state.routeCleanup = () => {
     hideSelectionNotePop();
+    hideNoteHoverPop();
     document.removeEventListener('keydown', onKey);
     document.removeEventListener('mousedown', onDocMouseDown);
     window.removeEventListener('scroll', onWinScroll);
@@ -1958,7 +2417,10 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
               <div class="wb-clean-item">
                 <div class="flex-between mb-8">
                   <strong class="text-sm">${esc(a.term_phrase)}</strong>
-                  <span class="text-sm text-muted">${a.note_type === 'original_note' ? '原注' : a.note_type === 'allusion' ? '典故注' : '译注'}</span>
+                  <div class="flex-row" style="gap:6px">
+                    <span class="text-sm text-muted">${a.note_type === 'original_note' ? '原注' : a.note_type === 'allusion' ? '典故注' : '译注'}</span>
+                    <button type="button" class="wb-micro-link" data-drawer-edit-note="${esc(a.id)}">${canEditAnnotation(a) ? '编辑' : '定位'}</button>
+                  </div>
                 </div>
                 <div class="font-serif text-sm" style="line-height:1.75;color:var(--ink-secondary)">${esc(a.content)}</div>
               </div>`
@@ -2024,6 +2486,16 @@ export async function renderWorkbench(root, slug, chapterId, queryParams) {
         }
       </div>
     `;
+
+    tabRoot.querySelectorAll('[data-drawer-edit-note]').forEach((btn) => {
+      btn.onclick = () => {
+        const annotId = btn.dataset.drawerEditNote;
+        document.getElementById('drawer-root').innerHTML = '';
+        activeDrawerParaId = null;
+        openNoteWorkspaceForAnnotation(p.id, annotId);
+        scrollRowIntoView(p.id, 'nearest');
+      };
+    });
 
     const annotForm = document.getElementById('add-annot-form');
     if (annotForm) {

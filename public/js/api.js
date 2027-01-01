@@ -229,6 +229,28 @@ export function highlightGlossaryTerms(text, glossary = []) {
 }
 
 /**
+ * Resolve the canonical character offset in `text` where an annotation's superscript sits.
+ */
+export function resolveAnnotationOffset(text, a) {
+  const raw = String(text || '');
+  if (!a) return raw.length;
+  if (Number.isInteger(a.anchor_offset) && a.anchor_offset >= 0 && a.anchor_offset <= raw.length) {
+    return a.anchor_offset;
+  }
+  const phrase = String(a.term_phrase || '').trim();
+  const legacyNum = phrase.match(/^注\s*\[(\d+)\]$/);
+  if (legacyNum) {
+    const token = `[${legacyNum[1]}]`;
+    const pos = raw.indexOf(token);
+    if (pos >= 0) return pos + token.length;
+  } else if (phrase) {
+    const pos = raw.indexOf(phrase);
+    if (pos >= 0) return pos + phrase.length;
+  }
+  return raw.length;
+}
+
+/**
  * Render translation text with both glossary term highlights AND inline superscript footnote markers
  * placed at each annotation's exact anchor_offset (or matched phrase / legacy [n] fallback).
  */
@@ -238,6 +260,11 @@ export function renderTranslationWithAnnotations(text, glossary = [], annotation
   const pendingOffset =
     opts && Number.isInteger(opts.pendingOffset) && opts.pendingOffset >= 0 && opts.pendingOffset <= raw.length
       ? opts.pendingOffset
+      : null;
+  const activeAnnotId = opts && opts.activeAnnotId !== undefined && opts.activeAnnotId !== null ? String(opts.activeAnnotId) : null;
+  const activeOffset =
+    opts && Number.isInteger(opts.activeOffset) && opts.activeOffset >= 0 && opts.activeOffset <= raw.length
+      ? opts.activeOffset
       : null;
 
   if (!list.length && pendingOffset === null) {
@@ -254,33 +281,17 @@ export function renderTranslationWithAnnotations(text, glossary = [], annotation
   const typeName = (t) => (t === 'original_note' ? '原注' : t === 'allusion' ? '典故注' : '译注');
 
   list.forEach((a, idx) => {
+    const pos = resolveAnnotationOffset(raw, a);
     const label = `${typeName(a.note_type)} · ${a.term_phrase || `注 ${idx + 1}`}`;
-    const supHtml = `<sup class="note-ref" data-para-id="${paraId}" data-annot-idx="${idx}" title="${esc(label)}">${idx + 1}</sup>`;
-    if (Number.isInteger(a.anchor_offset) && a.anchor_offset >= 0 && a.anchor_offset <= raw.length) {
-      pushMarker(a.anchor_offset, supHtml);
-      return;
-    }
-    const phrase = String(a.term_phrase || '').trim();
-    const legacyNum = phrase.match(/^注\s*\[(\d+)\]$/);
-    if (legacyNum) {
-      const token = `[${legacyNum[1]}]`;
-      const pos = raw.indexOf(token);
-      if (pos >= 0) {
-        pushMarker(pos + token.length, supHtml);
-        return;
-      }
-    } else if (phrase) {
-      const pos = raw.indexOf(phrase);
-      if (pos >= 0) {
-        pushMarker(pos + phrase.length, supHtml);
-        return;
-      }
-    }
-    pushMarker(raw.length, supHtml);
+    const isActive =
+      (activeAnnotId !== null && String(a.id) === activeAnnotId) ||
+      (activeAnnotId === null && activeOffset !== null && pos === activeOffset);
+    const supHtml = `<sup class="note-ref${isActive ? ' is-active' : ''}" data-para-id="${paraId}" data-annot-idx="${idx}" data-annot-id="${esc(a.id)}" data-annot-offset="${pos}" title="${esc(label)}">${idx + 1}</sup>`;
+    pushMarker(pos, supHtml);
   });
 
   if (pendingOffset !== null) {
-    pushMarker(pendingOffset, `<span class="wb-note-caret" title="新译注插入位置">注</span>`);
+    pushMarker(pendingOffset, `<span class="wb-note-caret" title="译注锚点位置">注</span>`);
   }
 
   const positions = [...markersByPos.keys()].sort((a, b) => a - b);

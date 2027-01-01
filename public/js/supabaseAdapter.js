@@ -622,9 +622,11 @@ function parseShardFootnotes(sp, paraId) {
     const raw = String(fn.text || '').trim();
     const isOriginal = /^【(?:原注|原注／编者注|编者注)】/.test(raw);
     const cleaned = raw.replace(/^【(?:译注|原注|编者注|原注／编者注|注释|按语)】\s*/, '');
+    const fnNum = Number.parseInt(fn.num, 10) || idx + 1;
     return {
       id: -(Math.abs(paraId) * 100 + idx + 1),
       _static_note: true,
+      source_footnote_num: fnNum,
       note_type: isOriginal ? 'original_note' : 'translator_note',
       term_phrase: `注 [${fn.num}]`,
       content: cleaned || raw,
@@ -633,20 +635,45 @@ function parseShardFootnotes(sp, paraId) {
   });
 }
 
-function mergeOriginalFootnotes(dbAnnots, shardPara, paraId) {
-  const base = Array.isArray(dbAnnots) ? [...dbAnnots] : [];
+function estimateAnnotPos(text, a) {
+  const raw = String(text || '');
+  if (Number.isInteger(a.anchor_offset) && a.anchor_offset >= 0 && a.anchor_offset <= raw.length) {
+    return a.anchor_offset;
+  }
+  const phrase = String(a.term_phrase || '').trim();
+  const legacyNum = phrase.match(/^注\s*\[(\d+)\]$/);
+  if (legacyNum) {
+    const token = `[${legacyNum[1]}]`;
+    const pos = raw.indexOf(token);
+    if (pos >= 0) return pos + token.length;
+  } else if (phrase) {
+    const pos = raw.indexOf(phrase);
+    if (pos >= 0) return pos + phrase.length;
+  }
+  return Number.MAX_SAFE_INTEGER;
+}
+
+function mergeOriginalFootnotes(dbAnnotsRaw, shardPara, paraId, translationText = '') {
+  const allDb = Array.isArray(dbAnnotsRaw) ? dbAnnotsRaw : [];
+  const suppressedNums = new Set();
+  for (const a of allDb) {
+    if (Number.isInteger(a.source_footnote_num)) suppressedNums.add(a.source_footnote_num);
+  }
+  const base = allDb.filter((a) => a.status !== 'hidden');
   const shardNotes = parseShardFootnotes(shardPara, paraId);
   const sig = (s) => String(s || '').replace(/\s+/g, '').slice(0, 18);
   const seen = new Set(base.map((a) => sig(a.content)));
   for (const sn of shardNotes) {
+    if (Number.isInteger(sn.source_footnote_num) && suppressedNums.has(sn.source_footnote_num)) continue;
     const k = sig(sn.content);
     if (k && seen.has(k)) continue;
     if (k) seen.add(k);
     base.push(sn);
   }
+  const refText = translationText || shardPara?.current_translation || shardPara?.ai_draft || '';
   base.sort((a, b) => {
-    const ao = Number.isInteger(a.anchor_offset) ? a.anchor_offset : Number.MAX_SAFE_INTEGER;
-    const bo = Number.isInteger(b.anchor_offset) ? b.anchor_offset : Number.MAX_SAFE_INTEGER;
+    const ao = estimateAnnotPos(refText, a);
+    const bo = estimateAnnotPos(refText, b);
     if (ao !== bo) return ao - bo;
     return (a.id || 0) - (b.id || 0);
   });
@@ -1012,7 +1039,7 @@ export async function cloudApi(pathWithQuery, options = {}) {
     const realIds = sliced.filter((p) => !p._static && p.id > 0).map((p) => p.id);
     const annotsByPara = {};
     if (realIds.length) {
-      const annots = await sbFetch(`/rest/v1/annotations?paragraph_id=in.(${realIds.join(',')})&status=eq.published&select=*&order=id.asc`);
+      const annots = await sbFetch(`/rest/v1/annotations?paragraph_id=in.(${realIds.join(',')})&status=in.(published,hidden)&select=*&order=id.asc`);
       for (const a of annots || []) {
         (annotsByPara[a.paragraph_id] = annotsByPara[a.paragraph_id] || []).push({ ...a, author_name: a.author_name_snapshot });
       }
@@ -1020,7 +1047,7 @@ export async function cloudApi(pathWithQuery, options = {}) {
 
     const finalParas = sliced.map((p) => {
       if (p._static) return p;
-      const aList = mergeOriginalFootnotes(annotsByPara[p.id] || [], shardByIndex.get(p.para_index), p.id);
+      const aList = mergeOriginalFootnotes(annotsByPara[p.id] || [], shardByIndex.get(p.para_index), p.id, p.current_translation);
       return {
         ...p,
         annotations: aList,
@@ -1111,7 +1138,8 @@ export async function cloudApi(pathWithQuery, options = {}) {
     const mappedAnnots = mergeOriginalFootnotes(
       (annots || []).map((a) => ({ ...a, author_name: a.author_name_snapshot || '编辑部' })),
       shardPara,
-      pid
+      pid,
+      para.current_translation
     );
 
     const approved = (revs || []).filter((r) => r.status === 'approved' && r.version_num).sort((a, b) => a.version_num - b.version_num);
@@ -1386,28 +1414,83 @@ export async function cloudApi(pathWithQuery, options = {}) {
     const noteType = allowedTypes.includes(body.note_type) ? body.note_type : 'translator_note';
     const rawOffset = body.anchor_offset;
     const anchorOffset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : null;
+    const srcNum = Number.isInteger(body.source_footnote_num) ? body.source_footnote_num : null;
+    const statusVal = body.status === 'hidden' ? 'hidden' : 'published';
+    const rowPayload = {
+      paragraph_id: pid,
+      book_id: bookId,
+      note_type: noteType,
+      term_phrase: String(body.term_phrase || '').trim(),
+      anchor_offset: anchorOffset,
+      content: String(body.content || '').trim(),
+      author_id: me.id,
+      author_name_snapshot: srcNum !== null && statusVal === 'published' ? `${me.display_name}（修订原译注）` : me.display_name,
+      status: statusVal,
+    };
+    if (srcNum !== null) rowPayload.source_footnote_num = srcNum;
     const inserted = await sbFetch('/rest/v1/annotations', {
       method: 'POST',
       prefer: 'return=representation',
-      body: {
-        paragraph_id: pid,
-        book_id: bookId,
-        note_type: noteType,
-        term_phrase: String(body.term_phrase || '').trim(),
-        anchor_offset: anchorOffset,
-        content: String(body.content || '').trim(),
-        author_id: me.id,
-        author_name_snapshot: me.display_name,
-      },
+      body: rowPayload,
     });
-    return { ok: true, id: inserted?.[0]?.id, paragraph_id: pid };
+    const saved = inserted?.[0] || null;
+    return {
+      ok: true,
+      id: saved?.id,
+      paragraph_id: pid,
+      annotation: saved ? { ...saved, author_name: saved.author_name_snapshot } : null,
+    };
   }
 
-  const delAnnotMatch = pathname.match(/^\/api\/annotations\/(\d+)$/);
-  if (method === 'DELETE' && delAnnotMatch) {
+  const annotItemMatch = pathname.match(/^\/api\/annotations\/(\d+)$/);
+  if (method === 'PATCH' && annotItemMatch) {
+    const me = await getCurrentProfile();
+    if (!me) throw new Error('请先登录后再修改译注');
+    const annotId = Number(annotItemMatch[1]);
+    const existingRows = await sbFetch(`/rest/v1/annotations?id=eq.${annotId}&select=*`);
+    const existing = existingRows?.[0];
+    if (!existing) throw new Error('未找到该译注');
+    const allowedTypes = ['translator_note', 'allusion', 'original_note'];
+    const patch = {
+      updated_at: new Date().toISOString(),
+    };
+    if (body.note_type && allowedTypes.includes(body.note_type)) patch.note_type = body.note_type;
+    if (body.term_phrase !== undefined) patch.term_phrase = String(body.term_phrase || '').trim();
+    if (body.content !== undefined) patch.content = String(body.content || '').trim();
+    if (body.anchor_offset !== undefined) {
+      patch.anchor_offset = Number.isInteger(body.anchor_offset) && body.anchor_offset >= 0 ? body.anchor_offset : null;
+    }
+    if (!existing.author_id && existing.author_name_snapshot && !existing.author_name_snapshot.includes(me.display_name)) {
+      patch.author_name_snapshot = `${me.display_name}（修订自${existing.author_name_snapshot}）`;
+    }
+    const updated = await sbFetch(`/rest/v1/annotations?id=eq.${annotId}`, {
+      method: 'PATCH',
+      prefer: 'return=representation',
+      body: patch,
+    });
+    const saved = updated?.[0] || null;
+    return {
+      ok: true,
+      id: annotId,
+      annotation: saved ? { ...saved, author_name: saved.author_name_snapshot } : null,
+    };
+  }
+
+  if (method === 'DELETE' && annotItemMatch) {
     const me = await getCurrentProfile();
     if (!me) throw new Error('请先登录');
-    await sbFetch(`/rest/v1/annotations?id=eq.${delAnnotMatch[1]}`, { method: 'DELETE' });
+    const annotId = Number(annotItemMatch[1]);
+    const existingRows = await sbFetch(`/rest/v1/annotations?id=eq.${annotId}&select=id,source_footnote_num`);
+    const existing = existingRows?.[0];
+    if (existing && Number.isInteger(existing.source_footnote_num)) {
+      // Soft-hide original PDF footnote override so the static shard copy does not reappear
+      await sbFetch(`/rest/v1/annotations?id=eq.${annotId}`, {
+        method: 'PATCH',
+        body: { status: 'hidden', updated_at: new Date().toISOString() },
+      });
+    } else {
+      await sbFetch(`/rest/v1/annotations?id=eq.${annotId}`, { method: 'DELETE' });
+    }
     return { ok: true };
   }
 
