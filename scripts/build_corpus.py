@@ -351,7 +351,8 @@ def extract_epub_paragraphs(epub_path: str):
             "Wikisource", "Distributed Proofreaders", "eBook #", "Release date",
             "Title page", "Navigation", "Copyright", "Table of Contents",
             "Transcriber's Note", "END OF THE PROJECT GUTENBERG", "START OF THE PROJECT GUTENBERG",
-            "SLUB TEI", "Oxford, UK", "Clarendon Press"
+            "SLUB TEI", "Oxford, UK", "Clarendon Press",
+            "Title:", "Author:", "Herausgeber: Paul Natorp",
         ]
 
         for sf in spine:
@@ -361,20 +362,29 @@ def extract_epub_paragraphs(epub_path: str):
             raw = z.read(sf).decode("utf-8", errors="ignore")
             body_m = re.search(r"<body[^>]*>(.*)</body>", raw, re.S | re.I)
             body = body_m.group(1) if body_m else raw
-            # Remove footnotes/endnotes divs if any
+            # Remove footnotes/endnotes divs and Chicago-press endnote/heading paragraphs
             body = re.sub(r"<div[^>]*class=[\"'][^\"']*footnote[^\"']*[\"'][^>]*>.*?</div>", "", body, flags=re.S | re.I)
 
             h_m = re.search(r"<h[1-3][^>]*>(.*?)</h[1-3]>", body, re.S | re.I)
             sec_title = clean_html_text(h_m.group(1)) if h_m else os.path.basename(sf)
 
-            raw_ps = re.findall(r"<p[^>]*>(.*?)</p>", body, re.S | re.I)
+            raw_ps = re.findall(r"<p([^>]*)>(.*?)</p>", body, re.S | re.I)
             paras = []
             pending_speaker = ""
-            for rp in raw_ps:
+            for p_attrs, rp in raw_ps:
+                cls_m = re.search(r'class=["\']([^"\']+)["\']', p_attrs, re.I)
+                p_cls = (cls_m.group(1).strip().lower() if cls_m else "")
+                # Skip endnotes and chapter number/title headings in Chicago Press / Hayek EPUB
+                if p_cls in ("ntx", "ct", "ct1"):
+                    continue
                 txt = clean_html_text(rp)
                 if not txt or len(txt) < 2:
                     continue
                 if any(sp in txt for sp in skip_patterns):
+                    continue
+                # Merge epigraph / block-quote attributions (e.g. "—F. D. Roosevelt", "—Lord Acton") into preceding quote
+                if (p_cls in ("extr", "txr") or (re.match(r"^[—–-]{1,2}\s*\S", txt) and len(txt) <= 80)) and paras:
+                    paras[-1] = paras[-1].rstrip() + " " + txt
                     continue
                 # Merge short Greek speaker labels like "[2a] ΕΥΘ." or "ΣΩ." into the next paragraph
                 if re.match(r"^(\[\w+\]\s*)*[Α-ΩA-Z]{2,8}\.$", txt) or (len(txt) <= 18 and txt.endswith(".") and " " not in txt.replace("[", "").replace("]", "").strip()[-8:]):
@@ -527,25 +537,98 @@ def lines_to_paragraphs(all_lines):
     return paras
 
 
+def visual_em_width(s: str) -> float:
+    """Estimate visual line width in CJK ems (CJK ~1.0, ASCII/Greek/Latin ~0.52)."""
+    w = 0.0
+    for ch in s:
+        o = ord(ch)
+        if 0x3000 <= o <= 0x9FFF or 0xFF00 <= o <= 0xFFEF:
+            w += 1.0
+        else:
+            w += 0.52
+    return w
+
+
 def pages_to_paragraphs(page_blocks, book_title, chapter_title):
-    """Reconstruct natural Chinese paragraphs from PDF pages without mid-sentence cuts or header leaks."""
+    """Reconstruct natural Chinese paragraphs from PDF pages without mid-sentence cuts, header leaks, or footnote spillovers."""
     paras = []
     all_footnotes = {}
 
     cur = ""
     prev_line_len = 0
     end_punct = set("。？！…」』”")
+    fn_closed_punct = set("。？！…」』”〕】.)")
     speaker_re = re.compile(r"^(【\d+[a-e]】\s*)?[\u4e00-\u9fa5·]{2,8}：")
     struct_re = re.compile(
         r"^(定义\s*[一二三四五六七八九十\dIVX]+|公理\s*[一二三四五六七八九十\dIVX]+|命题\s*[一二三四五六七八九十\dIVX]+|证明[：:]|推论[一二三四五六七八九十\d]*[：:]|附释[一二三四五六七八九十\d]*[：:]|引理\s*\d+|公设\s*\d+|§\s*\d+|第[一二三四五六七八九十百\d]+[章节卷篇部])"
     )
+    anchor_in_line_re = re.compile(r"【(?:\d+[a-e]|Ak\.\d+|§\s*\d+)】")
 
-    # Estimate typical full line width in this chapter
-    lengths = []
+    # First pass: parse each page and re-attach cross-page spillover footnotes (smaller-font lines at bottom of page N+1)
     parsed_pages = []
     for pg_num, pg_text in page_blocks:
         blines, fns = parse_pdf_page(pg_text, book_title, chapter_title)
-        parsed_pages.append((pg_num, blines, fns))
+        parsed_pages.append([pg_num, blines, fns])
+
+    # Estimate typical body visual width (in CJK ems) across top lines of pages
+    top_widths = []
+    for _, blines, _ in parsed_pages:
+        for l in blines[:12]:
+            st = l.strip()
+            if len(st) >= 20:
+                top_widths.append(visual_em_width(st))
+    body_med_em = sorted(top_widths)[int(len(top_widths) * 0.6)] if top_widths else 36.5
+
+    prev_open_fn = None  # (page_idx, fn_key)
+    for idx_pg, (pg_num, blines, fns) in enumerate(parsed_pages):
+        if prev_open_fn is not None and blines:
+            p_idx_prev, prev_key = prev_open_fn
+            # Scan backwards from bottom of blines for smaller-font spillover footnote lines
+            k = len(blines)
+            while k > 0:
+                st = blines[k - 1].strip()
+                if anchor_in_line_re.search(st):
+                    break
+                w = visual_em_width(st)
+                is_spill_marker = (
+                    st.startswith("者注：")
+                    or st.startswith("〕〔")
+                    or st.startswith("〔编者注")
+                    or st.startswith("〔译注：")
+                    or (k == len(blines) and st.endswith("〕") and not st.startswith("〔"))
+                )
+                if w >= body_med_em + 4.5 or is_spill_marker:
+                    k -= 1
+                elif k < len(blines) and (w >= body_med_em + 2.5 or (len(st) <= 20 and st.endswith(("。", "〕", "”", "）")))):
+                    # Closing short tail line already included when walking up; handle wrapped short line inside spillover
+                    break
+                else:
+                    # Allow a single short closing line at the very bottom if lines immediately above it are clearly wider footnote lines
+                    if k == len(blines) and k >= 2 and visual_em_width(blines[k - 2].strip()) >= body_med_em + 4.5 and not anchor_in_line_re.search(blines[k - 2]):
+                        k -= 1
+                    else:
+                        break
+            if k < len(blines):
+                spill_lines = [x.strip() for x in blines[k:]]
+                spill_text = "".join(spill_lines)
+                parsed_pages[p_idx_prev][2][prev_key] = smart_join_cn(parsed_pages[p_idx_prev][2][prev_key], spill_text)
+                parsed_pages[idx_pg][1] = blines[:k]
+                blines = parsed_pages[idx_pg][1]
+
+        # Check if this page ends with an incomplete footnote
+        if fns:
+            last_key = list(fns.keys())[-1]
+            last_val = fns[last_key].strip()
+            unclosed_bracket = last_val.count("〔") > last_val.count("〕")
+            if last_val and (last_val[-1] not in fn_closed_punct or unclosed_bracket):
+                prev_open_fn = (idx_pg, last_key)
+            else:
+                prev_open_fn = None
+        else:
+            prev_open_fn = None
+
+    lengths = []
+    for _, blines, _ in parsed_pages:
         for l in blines:
             if len(l.strip()) >= 20:
                 lengths.append(len(l.strip()))
@@ -584,15 +667,21 @@ def pages_to_paragraphs(page_blocks, book_title, chapter_title):
                 prev_line_len = len(st)
                 continue
 
+            # Merge epigraph attribution line (e.g. "——阿克顿勋爵[2]") directly onto the epigraph quote so EN & CN align 1-to-1!
+            is_epigraph_attr = st.startswith("——") and len(st) <= 42 and not re.search(r"[，。；！？]", st[:-4] if len(st) > 4 else st)
+            if is_epigraph_attr and len(cur) <= 220:
+                cur = cur.rstrip() + " " + st
+                flush()
+                prev_line_len = 0
+                continue
+
             prev_ends_sent = (cur[-1] in end_punct) or bool(re.search(r"[。？！…」』”](\[\d+\])+$", cur))
-            prev_ends_epigraph = bool(re.match(r"^——.+(\[\d+\])*$", cur.split("\n")[-1]))
             # Only allow speaker/structure breaks when the previous line actually finished a sentence or heading!
             is_speaker = prev_ends_sent and bool(speaker_re.match(st))
             is_struct = (prev_ends_sent or prev_line_len <= short_thresh) and bool(struct_re.match(st))
-            is_short_break = prev_line_len <= short_thresh and (prev_ends_sent or cur.endswith("：") or prev_ends_epigraph)
-            is_epigraph_line = prev_ends_sent and st.startswith("——") and len(st) <= 42
+            is_short_break = prev_line_len <= short_thresh and (prev_ends_sent or cur.endswith("："))
 
-            if is_speaker or is_struct or is_short_break or is_epigraph_line:
+            if is_speaker or is_struct or is_short_break:
                 flush()
                 cur = st
             else:
@@ -601,10 +690,10 @@ def pages_to_paragraphs(page_blocks, book_title, chapter_title):
 
     flush()
 
-    # Post-merge tiny stray fragments (<10 chars) unless dialogue or structural heading
+    # Post-merge tiny stray fragments (<12 chars) unless dialogue or structural heading
     merged = []
     for p in paras:
-        if merged and len(p) < 12 and "：" not in p and not struct_re.match(p) and not p.startswith("——"):
+        if merged and len(p) < 12 and "：" not in p and not struct_re.match(p):
             merged[-1] = smart_join_cn(merged[-1], p)
         else:
             merged.append(p)
@@ -950,8 +1039,29 @@ def main():
             if end_p >= start_p:
                 chapters_spec.append({"title": o["title"], "start_page": start_p, "end_page": end_p})
 
-        # Extract EPUB original text sections
+        # Extract EPUB original text sections (with per-book chapter-structure normalization)
         epub_sections = extract_epub_paragraphs(meta["epub"])
+        if meta["slug"] == "road-to-serfdom":
+            # Drop the trailing APPENDIX section (epub_c35) so the 17 chapters (Introduction + Ch 1..16) map 1-to-1!
+            epub_sections = [s for s in epub_sections if "c35" not in s["file"] and not (s["paragraphs"] and s["paragraphs"][0].startswith("APPENDIX"))]
+        elif meta["slug"] == "meditations-descartes" and len(epub_sections) == 9:
+            # Merge Epistola + Praefatio + Synopsis into Chapter 1 to match CN's 7 chapters 1-to-1
+            merged_front = {
+                "file": epub_sections[0]["file"],
+                "title": "Epistola + Praefatio + Synopsis",
+                "paragraphs": epub_sections[0]["paragraphs"] + epub_sections[1]["paragraphs"] + epub_sections[2]["paragraphs"],
+            }
+            epub_sections = [merged_front] + epub_sections[3:]
+        elif meta["slug"] == "man-a-machine" and len(epub_sections) >= 4:
+            # Merge Avertissement + Dedicace into Ch 1 and L'Homme machine into Ch 2
+            epub_sections = [
+                {"file": epub_sections[1]["file"], "title": "Avertissement + Dedicace", "paragraphs": epub_sections[1]["paragraphs"] + epub_sections[2]["paragraphs"]},
+                epub_sections[3],
+            ]
+        elif meta["slug"] == "critique-practical-reason" and len(epub_sections) >= 8:
+            # Drop PG title/author front matter (0, 1) and Paul Natorp editorial apparatus (7)
+            epub_sections = epub_sections[2:7]
+
         # Flatten all EPUB original paragraphs for proportional/anchor slicing across chapters
         all_orig_paras = []
         for sec in epub_sections:
